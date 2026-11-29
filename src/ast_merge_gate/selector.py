@@ -6,6 +6,7 @@ import os
 import re
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -233,6 +234,21 @@ def _walk_python_files(target_root: Path, test_globs: Sequence[str]) -> list[tup
     return found
 
 
+def _read_utf8_file(item: tuple[str, str]) -> tuple[str, str]:
+    rel, abs_path = item
+    with open(abs_path, "rb") as handle:
+        return rel, handle.read().decode("utf-8", "replace")
+
+
+def _read_files_ordered(items: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Read ``(rel_posix, abs_path)`` files in parallel on Windows for NTFS syscall throughput."""
+    if os.name == "nt" and len(items) >= 32:
+        workers = min(8, max(4, (os.cpu_count() or 4) * 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_read_utf8_file, items))
+    return [_read_utf8_file(item) for item in items]
+
+
 class SelectorIndex:
     """Single-pass inverted token & 1-hop helper graph index over a repository's test suite."""
 
@@ -283,9 +299,7 @@ class SelectorIndex:
         module_import_to_tests: dict[str, set[str]] = defaultdict(set)
         test_contents: dict[str, str] = {}
 
-        for rel, abs_path in test_files_list:
-            with open(abs_path, "rb") as handle:
-                text = handle.read().decode("utf-8", "replace")
+        for rel, text in _read_files_ordered(test_files_list):
             test_contents[rel] = text
             for tok in set(_IDENT_RE.findall(text)):
                 ident_to_tests[tok].add(rel)
