@@ -1,0 +1,178 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="ast-merge-gate logo" width="220" />
+</p>
+
+<h1 align="center">ast-merge-gate</h1>
+
+<p align="center">
+  <strong>Zero-dependency AST-scoped test selector, ephemeral git worktree trial-merge runner, and PreToolUse receipt guard for Python repositories.</strong>
+</p>
+
+<p align="center">
+  Pure Python 3.9+ standard library &middot; 0 runtime dependencies &middot; Cross-platform (macOS, Linux, Windows) &middot; Google Antigravity &amp; Claude Code plugin
+</p>
+
+---
+
+## Why `ast-merge-gate`?
+
+Merging feature or agent-authored worktree branches into `main` typically fails in one of two ways:
+
+1. **Running the entire test suite on every small merge** burns minutes (or hours on data-heavy repositories) even when only one function or docstring changed.
+2. **Running ad-hoc tests in the main checkout** risks mutating your working tree, silently skipping tests introduced on the branch, leaving stale editable `.pth` imports pointing at old code, or hitting OOM when background jobs are already running.
+
+`ast-merge-gate` solves both cleanly in pure Python stdlib:
+
+- **Comment- & Docstring-Invariant AST Diffing:** Formatting, comment, and docstring-only edits select `0` tests. Function, method, class-header/constructor, and module-constant edits emit exact canonical symbols; syntax errors fail closed (`*`).
+- **O(1) Single-Pass Reverse Index + 1-Hop Helper Graph:** Indexes 300+ test files and `tests/` helper/fixture modules in milliseconds (`p50 < 25 ms`), enforcing strict word boundaries (`>= 4` chars) and `.name(` method-call boundaries (`< 4` chars) to prevent false fan-out.
+- **Ephemeral Detached Worktree Trial Merge:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, symlinks git-ignored data caches and `.venv` (while excluding `.git`, `.agents/state`, and caches), runs tests with `worktree/src` shadowing editable installs, and unlinks every symlink before removing and pruning the worktree.
+- **Isolated Per-File Execution with Peak RSS & Skip Regression Guard:** Runs each selected test file in its own subprocess (`pytest` when installed, or zero-dependency `unittest` + plain-function runner), tracks peak RSS, enforces expiring `ruled_failing` exemptions, and lazily checks `HEAD` to fail closed on any newly introduced test skip (`NEW SKIP`).
+- **Atomic PASS Receipt & Optional `PreToolUse` Hook:** Writes an atomic `merge_gate_receipt.json` tied to `(head_sha, branch_sha, diff_sha256)`. Enable `"enforce_hook_before_merge": true` to have Google Antigravity or Claude Code block `git merge <branch>` until a matching `PASS` receipt exists.
+
+---
+
+## Quick Start
+
+### Install (Editable or Direct Module Execution)
+
+```bash
+# Editable install (zero external runtime dependencies)
+pip install -e /path/to/ast-merge-gate
+
+# Or run directly from source without installing
+PYTHONPATH=/path/to/ast-merge-gate/src python3 -m ast_merge_gate --help
+```
+
+### Common Commands
+
+```bash
+# 1. Preview selected tests and reasons for a feature branch (read-only, no receipt)
+ast-merge-gate feature/parser-fix --list --json
+
+# 2. Run isolated trial-merge gate in an ephemeral detached worktree
+ast-merge-gate feature/parser-fix
+
+# 3. Parallelize isolated per-file test subprocesses
+ast-merge-gate feature/parser-fix --jobs 4
+
+# 4. Gate local working-tree edits relative to a commit or tag (includes untracked .py files)
+ast-merge-gate --since HEAD~1
+
+# 5. Inspect or test an already-staged in-place merge without creating a worktree
+ast-merge-gate feature/parser-fix --in-place
+```
+
+### Exit Codes
+
+| Exit Code | Status | Meaning |
+|---|---|---|
+| `0` | `PASS` / `LIST` | All selected tests passed (or `--list` succeeded). Writes atomic `PASS` receipt on real runs. |
+| `1` | `FAIL` | Test failure, subprocess timeout, newly introduced skip (`NEW SKIP`), expired `ruled_failing`, or missing `always_run` path. |
+| `2` | `REFUSED` | Merge conflict, active repository driver process, available RAM below `min_free_ram_gb`, or invalid CLI/git revision. |
+
+---
+
+## Configuration
+
+Configure `ast-merge-gate` in `pyproject.toml` under `[tool.ast-merge-gate]`, in `.agents/merge-gate.json`, or both (`.agents/merge-gate.json` overlays `pyproject.toml`). Linked git worktrees automatically inherit the main repository's configuration as a base layer. See [examples/merge-gate.example.json](examples/merge-gate.example.json).
+
+```json
+{
+  "source_globs": ["src/**/*.py"],
+  "test_globs": ["tests/**/test_*.py", "tests/**/*_test.py"],
+  "full_suite_trigger_globs": ["pyproject.toml", "conftest.py", "tests/conftest.py"],
+  "always_run": [],
+  "active_driver_patterns": [],
+  "min_free_ram_gb": 2.0,
+  "max_parallel_files": 1,
+  "per_file_timeout_seconds": 300,
+  "fail_on_new_skips": true,
+  "ignore_symlink_excludes": [
+    ".git",
+    ".venv",
+    "venv",
+    ".claude",
+    ".agents/state",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache"
+  ],
+  "test_env": {
+    "PYTHONHASHSEED": "0",
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "POLARS_MAX_THREADS": "1"
+  },
+  "receipt_path": ".agents/state/merge_gate_receipt.json",
+  "enforce_hook_before_merge": false,
+  "ruled_failing": {
+    "tests/test_legacy.py::test_known_issue": {
+      "reason": "Tracked upstream migration #42",
+      "expires_on": "2026-12-31"
+    }
+  }
+}
+```
+
+### Equivalent `pyproject.toml` Syntax (Python 3.9+ Compatible)
+
+```toml
+[tool.ast-merge-gate]
+source_globs = ["src/**/*.py"]
+test_globs = ["tests/**/test_*.py", "tests/**/*_test.py"]
+always_run = ["tests/test_smoke.py"]
+min_free_ram_gb = 2.0
+fail_on_new_skips = true
+enforce_hook_before_merge = false
+
+[tool.ast-merge-gate.test_env]
+PYTHONHASHSEED = "0"
+OMP_NUM_THREADS = "1"
+
+[tool.ast-merge-gate.ruled_failing."tests/test_legacy.py::test_known_issue"]
+reason = "Tracked upstream migration #42"
+expires_on = "2026-12-31"
+```
+
+---
+
+## Optional `PreToolUse` Receipt Guard (Antigravity & Claude Code)
+
+`ast-merge-gate` ships with `plugin.json`, `hooks.json`, and `./hooks/merge_gate_hook.py` for both **Google Antigravity** (`run_command`) and **Claude Code** (`Bash`).
+
+1. Enable enforcement in your target repository's `.agents/merge-gate.json` (or `[tool.ast-merge-gate]`):
+   ```json
+   {
+     "enforce_hook_before_merge": true
+   }
+   ```
+2. Install the plugin (or wire `./hooks/merge_gate_hook.py` in your harness `PreToolUse` hook config).
+3. Safe flags (`git merge --no-commit`, `--abort`, `--quit`, `--continue`, `--help`) are always allowed. Any real `git merge <branch>` (including compound chains like `cd /path/to/repo && git merge feature` or `git -C /path/to/repo merge feature`) is blocked until `.agents/state/merge_gate_receipt.json` contains `status == "PASS"` matching both `HEAD` and `<branch>^{commit}`.
+
+---
+
+## Benchmarks & Development
+
+```bash
+# Compile all Python modules
+python3 -m compileall -q src hooks benchmarks tests
+
+# Run zero-dependency unittest suite
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Run synthetic 200-module / 300-test latency benchmark with p50/p99 gates
+PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0
+
+# Optional dev checks (ruff + mypy --strict + pytest)
+ruff check src tests benchmarks hooks
+mypy --strict src
+pytest -q
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [rules/AGENTS.md](rules/AGENTS.md) for agent policy guidance, and [skills/safe-worktree-merge/SKILL.md](skills/safe-worktree-merge/SKILL.md) for the step-by-step merge workflow skill.
+
+## License
+
+MIT License. Copyright (c) 2026 Zac de Lusignan. See [LICENSE](LICENSE).

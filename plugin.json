@@ -1,0 +1,18 @@
+{
+  "name": "ast-merge-gate",
+  "displayName": "AST Merge Gate",
+  "version": "0.1.0",
+  "description": "Zero-dependency AST-scoped test selector, ephemeral detached git worktree trial-merge runner, fail-closed skip regression detector, and optional PreToolUse git merge receipt guard (pure Python stdlib).",
+  "author": {
+    "name": "Zac de Lusignan",
+    "url": "https://github.com/lusignan"
+  },
+  "repository": "https://github.com/lusignan/ast-merge-gate",
+  "homepage": "https://github.com/lusignan/ast-merge-gate",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Preview which tests ast-merge-gate selects for a branch using --list --json",
+    "Run an ephemeral worktree trial merge gate against a feature branch before merging",
+    "Enable enforce_hook_before_merge so git merge requires a verified PASS receipt"
+  ]
+}

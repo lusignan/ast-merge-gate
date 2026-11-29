@@ -1,0 +1,37 @@
+{
+  "source_globs": ["src/**/*.py"],
+  "test_globs": ["tests/**/test_*.py", "tests/**/*_test.py"],
+  "full_suite_trigger_globs": ["pyproject.toml", "conftest.py", "tests/conftest.py"],
+  "always_run": [],
+  "active_driver_patterns": [],
+  "min_free_ram_gb": 2.0,
+  "max_parallel_files": 1,
+  "per_file_timeout_seconds": 300,
+  "fail_on_new_skips": true,
+  "ignore_symlink_excludes": [
+    ".git",
+    ".venv",
+    "venv",
+    ".claude",
+    ".agents/state",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache"
+  ],
+  "test_env": {
+    "PYTHONHASHSEED": "0",
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "POLARS_MAX_THREADS": "1"
+  },
+  "receipt_path": ".agents/state/merge_gate_receipt.json",
+  "enforce_hook_before_merge": false,
+  "ruled_failing": {
+    "tests/test_legacy.py::test_known_issue": {
+      "reason": "Tracked upstream migration #42",
+      "expires_on": "2026-12-31"
+    }
+  }
+}

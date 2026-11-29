@@ -1,0 +1,16 @@
+{
+  "ast-merge-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/merge_gate_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

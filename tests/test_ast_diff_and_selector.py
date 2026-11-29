@@ -1,0 +1,458 @@
+"""Unit tests for config loading, globstar matching, AST diffing, and 1-hop test selection."""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ast_merge_gate.ast_diff import changed_symbols, extract_units
+from ast_merge_gate.config import (
+    MergeGateConfig,
+    compile_glob,
+    is_source_file,
+    load_config,
+    matches_any_glob,
+    parse_pyproject_toml_fallback,
+)
+from ast_merge_gate.selector import SelectorIndex, select_tests_for_changes
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+class TestConfigAndGlobs(unittest.TestCase):
+    def test_globstar_zero_and_nested_depth(self) -> None:
+        globs = ("tests/**/test_*.py", "tests/**/*_test.py")
+        self.assertTrue(matches_any_glob("tests/test_alpha.py", globs))
+        self.assertTrue(matches_any_glob("tests/unit/test_alpha.py", globs))
+        self.assertTrue(matches_any_glob("tests/a/b/c/beta_test.py", globs))
+        self.assertTrue(matches_any_glob(r"tests\sub\test_win.py", globs))
+        self.assertFalse(matches_any_glob("tests/helpers.py", globs))
+        self.assertFalse(matches_any_glob("other/tests/test_alpha.py", globs))
+
+        self.assertIsNotNone(compile_glob("**/*.py").match("root_mod.py"))
+        self.assertIsNotNone(compile_glob("**/*.py").match("a/b/mod.py"))
+        self.assertIsNotNone(compile_glob("src/**").match("src"))
+        self.assertIsNotNone(compile_glob("src/**").match("src/pkg/x.py"))
+        self.assertIsNotNone(compile_glob("mod_?.py").match("mod_a.py"))
+        self.assertIsNone(compile_glob("mod_?.py").match("mod_ab.py"))
+
+    def test_parse_pyproject_toml_fallback_complete_schema(self) -> None:
+        sample = """
+# Top-level comment
+[project]
+name = "sample-proj"
+dependencies = []
+
+[tool.ast-merge-gate]
+source_globs = [
+    "src/**/*.py", # inline comment
+    "lib/**/*.py",
+]
+always_run = ["tests/test_smoke.py"]
+min_free_ram_gb = 3.5
+max_parallel_files = 4
+per_file_timeout_seconds = 120
+fail_on_new_skips = false
+enforce_hook_before_merge = true
+receipt_path = '.agents/state/custom_receipt.json'
+
+[tool.ast-merge-gate.test_env]
+PYTHONHASHSEED = "42"
+CUSTOM_FLAG = "on"
+
+[tool.ast-merge-gate.ruled_failing."tests/test_legacy.py::test_known_issue"]
+reason = "Tracked upstream migration #42"
+expires_on = "2026-12-31"
+
+[tool.ast-merge-gate.ruled_failing]
+"tests/test_other.py::test_inline" = { reason = "Inline reason #7", expires_on = "2027-01-15" }
+"""
+        parsed = parse_pyproject_toml_fallback(sample)
+        sec = parsed["tool"]["ast-merge-gate"]
+        self.assertEqual(sec["source_globs"], ["src/**/*.py", "lib/**/*.py"])
+        self.assertEqual(sec["always_run"], ["tests/test_smoke.py"])
+        self.assertAlmostEqual(sec["min_free_ram_gb"], 3.5)
+        self.assertEqual(sec["max_parallel_files"], 4)
+        self.assertEqual(sec["per_file_timeout_seconds"], 120)
+        self.assertIs(sec["fail_on_new_skips"], False)
+        self.assertIs(sec["enforce_hook_before_merge"], True)
+        self.assertEqual(sec["receipt_path"], ".agents/state/custom_receipt.json")
+        self.assertEqual(sec["test_env"]["PYTHONHASHSEED"], "42")
+        self.assertEqual(sec["test_env"]["CUSTOM_FLAG"], "on")
+        rf = sec["ruled_failing"]
+        self.assertEqual(
+            rf["tests/test_legacy.py::test_known_issue"],
+            {"reason": "Tracked upstream migration #42", "expires_on": "2026-12-31"},
+        )
+        self.assertEqual(
+            rf["tests/test_other.py::test_inline"],
+            {"reason": "Inline reason #7", "expires_on": "2027-01-15"},
+        )
+
+    def test_load_config_overlay_and_no_parent_walk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            # Parent dir has a trap config that MUST NEVER be read
+            (parent / ".agents").mkdir()
+            (parent / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"min_free_ram_gb": 99.0}),
+                encoding="utf-8",
+            )
+            repo = parent / "repo"
+            repo.mkdir()
+            (repo / "pyproject.toml").write_text(
+                '[tool.ast-merge-gate]\nmin_free_ram_gb = 4.0\nmax_parallel_files = 2\n',
+                encoding="utf-8",
+            )
+            (repo / ".agents").mkdir()
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"max_parallel_files": 3, "enforce_hook_before_merge": True}),
+                encoding="utf-8",
+            )
+            cfg = load_config(repo)
+            self.assertAlmostEqual(cfg.min_free_ram_gb, 4.0)
+            self.assertEqual(cfg.max_parallel_files, 3)
+            self.assertTrue(cfg.enforce_hook_before_merge)
+            self.assertFalse(cfg.source_globs_explicit)
+            # Flat-layout auto-detection when src/ is absent
+            self.assertTrue(is_source_file("mypkg/core.py", cfg, repo))
+            self.assertFalse(is_source_file("tests/test_core.py", cfg, repo))
+
+    def test_linked_worktree_inherits_main_repo_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            main_repo = base / "main_repo"
+            main_repo.mkdir()
+            _git(main_repo, "init", "-b", "main")
+            _git(main_repo, "config", "user.name", "tester")
+            _git(main_repo, "config", "user.email", "tester@example.com")
+            (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            _git(main_repo, "add", "README.md")
+            _git(main_repo, "commit", "-m", "init")
+
+            (main_repo / ".agents").mkdir()
+            (main_repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"min_free_ram_gb": 1.25, "max_parallel_files": 4}),
+                encoding="utf-8",
+            )
+
+            linked_wt = base / "linked_wt"
+            _git(main_repo, "worktree", "add", "-b", "feat", str(linked_wt), "HEAD")
+            try:
+                cfg_inherited = load_config(linked_wt)
+                self.assertAlmostEqual(cfg_inherited.min_free_ram_gb, 1.25)
+                self.assertEqual(cfg_inherited.max_parallel_files, 4)
+
+                # Local worktree override takes precedence over inherited main repo config
+                (linked_wt / ".agents").mkdir()
+                (linked_wt / ".agents" / "merge-gate.json").write_text(
+                    json.dumps({"max_parallel_files": 2}),
+                    encoding="utf-8",
+                )
+                cfg_overridden = load_config(linked_wt)
+                self.assertAlmostEqual(cfg_overridden.min_free_ram_gb, 1.25)
+                self.assertEqual(cfg_overridden.max_parallel_files, 2)
+            finally:
+                _git(main_repo, "worktree", "remove", "--force", str(linked_wt))
+
+
+class TestAstDiff(unittest.TestCase):
+    def test_comments_whitespace_and_docstrings_are_noop(self) -> None:
+        old = '''"""Old module doc."""
+# top comment
+class Widget:
+    """Old class doc."""
+    def stub(self):
+        pass
+
+    def compute(self, x):
+        """Old method doc."""
+        return x + 1
+'''
+        new = '''"""Completely rewritten module docstring."""
+class Widget:
+    """Rewritten class doc."""
+    def stub(self):
+        """Docstring replacing pass in a stub."""
+
+    def compute(
+        self,
+        x,  # inline formatting change
+    ):
+        # comment added
+        return (x + 1)
+'''
+        self.assertEqual(changed_symbols(old, new, file_path="src/pkg/widget.py"), set())
+
+    def test_method_vs_constructor_and_class_header_granularity(self) -> None:
+        base = '''
+class Calculator:
+    RATE = 10
+
+    def __init__(self, offset: int) -> None:
+        self.offset = offset
+
+    def compute_score(self, x: int) -> int:
+        return x + self.offset
+'''
+        method_edit = base.replace("return x + self.offset", "return x * 2 + self.offset")
+        syms_method = changed_symbols(base, method_edit, file_path="src/pkg/calc.py")
+        self.assertEqual(syms_method, {"compute_score", "Calculator.compute_score"})
+
+        init_edit = base.replace("self.offset = offset", "self.offset = offset + 1")
+        syms_init = changed_symbols(base, init_edit, file_path="src/pkg/calc.py")
+        self.assertIn("Calculator", syms_init)
+        self.assertIn("Calculator.__init__", syms_init)
+        self.assertNotIn("__init__", syms_init)
+
+        attr_edit = base.replace("RATE = 10", "RATE = 20")
+        syms_attr = changed_symbols(base, attr_edit, file_path="src/pkg/calc.py")
+        self.assertEqual(syms_attr, {"Calculator"})
+
+    def test_constants_short_uppercase_and_deletions_and_syntax_error(self) -> None:
+        old = """
+MAX_RETRIES = 3
+PI = 3.14
+tmp = 1
+
+def legacy_helper() -> int:
+    return 1
+"""
+        new = """
+MAX_RETRIES = 5
+PI = 3.14159
+tmp = 2
+"""
+        syms = changed_symbols(old, new, file_path="src/pkg/constants.py")
+        self.assertIn("MAX_RETRIES", syms)
+        self.assertIn("constants.MAX_RETRIES", syms)
+        self.assertIn("constants.PI", syms)
+        self.assertNotIn("PI", syms)
+        self.assertNotIn("tmp", syms)
+        self.assertIn("legacy_helper", syms)
+
+        # Entire deleted module emits module_stem when len >= 4
+        deleted_syms = changed_symbols("def alpha() -> int:\n    return 1\n", None, file_path="src/pkg/planner.py")
+        self.assertIn("alpha", deleted_syms)
+        self.assertIn("planner", deleted_syms)
+
+        # Syntax error fails closed
+        self.assertEqual(changed_symbols(old, "def broken(:\n", file_path="src/pkg/constants.py"), {"*"})
+        self.assertIn("constants.PI", extract_units(old, module_stem="constants"))
+
+
+class TestSelectorGraph(unittest.TestCase):
+    def test_boundaries_dotted_refs_1hop_helpers_and_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests" / "fixtures").mkdir(parents=True)
+
+            (root / "src" / "pkg" / "core.py").write_text(
+                "PI = 3.14\n"
+                "def bar_baz(x): return x + 1\n"
+                "def run(x): return x\n"
+                "def indirect_fn(x): return x * 2\n"
+                "def conftest_target(x): return x + 9\n",
+                encoding="utf-8",
+            )
+
+            # Helper files under tests/
+            (root / "tests" / "helpers.py").write_text(
+                "from pkg.core import indirect_fn\n"
+                "def make_sample():\n"
+                "    return indirect_fn(5)\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "conftest.py").write_text(
+                "from pkg.core import conftest_target\n"
+                "def shared_fixture():\n"
+                "    return conftest_target(1)\n",
+                encoding="utf-8",
+            )
+
+            # Test files exercising exact boundaries
+            (root / "tests" / "test_word_hit.py").write_text(
+                "from pkg.core import bar_baz\ndef test_ok(): assert bar_baz(1) == 2\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_word_miss.py").write_text(
+                "def test_ok():\n    my_bar_baz_extra = 1\n    run = 2\n    assert my_bar_baz_extra + run == 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_short_call.py").write_text(
+                "def test_short(obj): assert obj.run(1) == 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_const_chain.py").write_text(
+                "import pkg.core\ndef test_pi(): assert pkg.core.PI > 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_const_from.py").write_text(
+                "from pkg.core import PI\ndef test_pi(): assert PI > 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_helper_consumer.py").write_text(
+                "from tests.helpers import make_sample\ndef test_h(): assert make_sample() == 10\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_fixture_consumer.py").write_text(
+                "def test_f(shared_fixture): assert shared_fixture == 10\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            # 1. >= 4-char word boundary
+            plan_word = select_tests_for_changes(
+                root,
+                {"src/pkg/core.py": ("def bar_baz(x): return x + 1\n", "def bar_baz(x): return x + 2\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_word.selected, ("tests/test_word_hit.py",))
+            self.assertEqual(plan_word["tests/test_word_hit.py"], ("bar_baz",))
+            self.assertEqual(len(plan_word), 1)
+
+            # 2. < 4-char short call boundary (.run( only, never bare `run = 2`)
+            plan_short = select_tests_for_changes(
+                root,
+                {"src/pkg/core.py": ("def run(x): return x\n", "def run(x): return x + 1\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_short.selected, ("tests/test_short_call.py",))
+
+            # 3. Short uppercase constant via both chained dotted and `from ... import`
+            plan_pi = select_tests_for_changes(
+                root,
+                {"src/pkg/core.py": ("PI = 3.14\n", "PI = 3.14159\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(
+                plan_pi.selected,
+                ("tests/test_const_chain.py", "tests/test_const_from.py"),
+            )
+
+            # 4. 1-hop helper graph (tests/helpers.py)
+            plan_helper = select_tests_for_changes(
+                root,
+                {"src/pkg/core.py": ("def indirect_fn(x): return x * 2\n", "def indirect_fn(x): return x * 3\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_helper.selected, ("tests/test_helper_consumer.py",))
+            self.assertEqual(plan_helper["tests/test_helper_consumer.py"], ("indirect_fn",))
+
+            # 5. 1-hop conftest fixture function
+            plan_fix = select_tests_for_changes(
+                root,
+                {"src/pkg/core.py": ("def conftest_target(x): return x + 9\n", "def conftest_target(x): return x + 10\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_fix.selected, ("tests/test_fixture_consumer.py",))
+
+            # 6. Full-suite trigger via pyproject.toml
+            plan_full = select_tests_for_changes(
+                root,
+                {"pyproject.toml": ("[project]\n", "[project]\nversion='0.2'\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertTrue(plan_full.full_suite_triggered)
+            self.assertEqual(len(plan_full.selected), 7)
+
+            # 7. Missing always_run fails closed to full suite and records missing path
+            cfg_missing = MergeGateConfig(always_run=("tests/test_does_not_exist.py",))
+            plan_missing = select_tests_for_changes(root, {}, cfg_missing, index=idx)
+            self.assertTrue(plan_missing.full_suite_triggered)
+            self.assertEqual(plan_missing.missing_always_run, ("tests/test_does_not_exist.py",))
+            self.assertEqual(len(plan_missing.selected), 7)
+
+    def test_multiline_imports_with_inline_comments_and_parens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+
+            (root / "src" / "pkg" / "constants.py").write_text(
+                "MAX_ITEMS = 10\nPI = 3.14\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "pkg" / "engine.py").write_text(
+                "def engine_step(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "other.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "tests" / "helpers.py").write_text(
+                "from pkg.engine import engine_step\n"
+                "def _private_step() -> int:\n"
+                "    return engine_step(2)\n"
+                "def run_fixture() -> int:\n"
+                "    return _private_step()\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_multiline_const.py").write_text(
+                "from pkg.constants import (\n"
+                "    MAX_ITEMS,  # note (paren)\n"
+                "    PI,  # short uppercase constant after comment with )\n"
+                ")\n"
+                "def test_pi() -> None:\n"
+                "    assert MAX_ITEMS > 0 and PI > 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_multiline_helper.py").write_text(
+                "from tests import (\n"
+                "    other,  # note)\n"
+                "    helpers,  # 1-hop helper module after comment with )\n"
+                ")\n"
+                "def test_h() -> None:\n"
+                "    assert other.VALUE == 1 and helpers.run_fixture() == 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_unrelated.py").write_text(
+                "def test_noop() -> None:\n    assert True\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            plan_pi = select_tests_for_changes(
+                root,
+                {"src/pkg/constants.py": ("MAX_ITEMS = 10\nPI = 3.14\n", "MAX_ITEMS = 10\nPI = 3.14159\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_pi.selected, ("tests/test_multiline_const.py",))
+            self.assertEqual(plan_pi["tests/test_multiline_const.py"], ("constants.PI",))
+
+            plan_helper = select_tests_for_changes(
+                root,
+                {
+                    "src/pkg/engine.py": (
+                        "def engine_step(x: int) -> int:\n    return x + 1\n",
+                        "def engine_step(x: int) -> int:\n    return x + 2\n",
+                    )
+                },
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_helper.selected, ("tests/test_multiline_helper.py",))
+            self.assertEqual(plan_helper["tests/test_multiline_helper.py"], ("engine_step",))
+
+
+if __name__ == "__main__":
+    unittest.main()
