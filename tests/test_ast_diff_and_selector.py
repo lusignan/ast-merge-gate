@@ -16,7 +16,12 @@ from ast_merge_gate.config import (
     matches_any_glob,
     parse_pyproject_toml_fallback,
 )
-from ast_merge_gate.selector import SelectorIndex, select_tests_for_changes
+from ast_merge_gate.selector import (
+    CodeReferences,
+    SelectorIndex,
+    extract_code_references,
+    select_tests_for_changes,
+)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -62,6 +67,7 @@ min_free_ram_gb = 3.5
 max_parallel_files = 4
 per_file_timeout_seconds = 120
 fail_on_new_skips = false
+discount_base_failures = true
 enforce_hook_before_merge = true
 receipt_path = '.agents/state/custom_receipt.json'
 
@@ -84,6 +90,7 @@ expires_on = "2026-12-31"
         self.assertEqual(sec["max_parallel_files"], 4)
         self.assertEqual(sec["per_file_timeout_seconds"], 120)
         self.assertIs(sec["fail_on_new_skips"], False)
+        self.assertIs(sec["discount_base_failures"], True)
         self.assertIs(sec["enforce_hook_before_merge"], True)
         self.assertEqual(sec["receipt_path"], ".agents/state/custom_receipt.json")
         self.assertEqual(sec["test_env"]["PYTHONHASHSEED"], "42")
@@ -122,7 +129,21 @@ expires_on = "2026-12-31"
             self.assertAlmostEqual(cfg.min_free_ram_gb, 4.0)
             self.assertEqual(cfg.max_parallel_files, 3)
             self.assertTrue(cfg.enforce_hook_before_merge)
+            self.assertFalse(cfg.discount_base_failures)
             self.assertFalse(cfg.source_globs_explicit)
+            # JSON overlay turns discount_base_failures on cleanly
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps(
+                    {
+                        "max_parallel_files": 3,
+                        "enforce_hook_before_merge": True,
+                        "discount_base_failures": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_disc = load_config(repo)
+            self.assertTrue(cfg_disc.discount_base_failures)
             # Flat-layout auto-detection when src/ is absent
             self.assertTrue(is_source_file("mypkg/core.py", cfg, repo))
             self.assertFalse(is_source_file("tests/test_core.py", cfg, repo))
@@ -452,6 +473,237 @@ class TestSelectorGraph(unittest.TestCase):
             )
             self.assertEqual(plan_helper.selected, ("tests/test_multiline_helper.py",))
             self.assertEqual(plan_helper["tests/test_multiline_helper.py"], ("engine_step",))
+
+    def test_docstrings_comments_and_prose_strings_do_not_false_select(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+
+            hooks_base = (
+                "def stop() -> int:\n"
+                "    return 1\n\n"
+                "def cover() -> int:\n"
+                "    return 2\n\n"
+                "class Runner:\n"
+                "    def fit(self, x: int) -> int:\n"
+                "        return x + 1\n"
+            )
+            (root / "src" / "pkg" / "hooks.py").write_text(hooks_base, encoding="utf-8")
+
+            # Helper and conftest files whose docstrings and comments mention stop/cover/.fit(
+            (root / "tests" / "helpers.py").write_text(
+                '"""Helper module mentioning stop, cover, and obj.fit(x) in docstring."""\n'
+                "# Comment referencing stop, cover, and Runner.fit(1)\n"
+                "def make_unrelated_value() -> int:\n"
+                '    """Docstring mentioning stop and cover and .fit(."""\n'
+                "    msg = 'prose stop cover .fit('\n"
+                "    return len(msg)\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "conftest.py").write_text(
+                '"""Conftest docstring referencing stop and cover."""\n'
+                "def benign_fixture() -> int:\n"
+                '    """Should stop and cover .fit( in docstring only."""\n'
+                "    # stop cover .fit(\n"
+                "    return 42\n",
+                encoding="utf-8",
+            )
+
+            # Unrelated test files that only mention stop, cover, and .fit( in prose/comments
+            (root / "tests" / "test_prose_only.py").write_text(
+                '"""Module docstring explaining stop, cover, and runner.fit(1)."""\n'
+                "# Comment: verify stop and cover and obj.fit(x)\n"
+                "class TestProse:\n"
+                '    """Class docstring with stop, cover, and .fit(."""\n'
+                "    def test_stop_and_cover_message(self) -> None:\n"
+                '        """Function docstring: should stop and cover .fit(."""\n'
+                "        cond = True  # stop cover .fit(\n"
+                '        assert cond, "should stop and cover .fit("\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_helper_prose_consumer.py").write_text(
+                "from tests.helpers import make_unrelated_value\n"
+                "def test_uses_helper(benign_fixture: int) -> None:\n"
+                "    assert make_unrelated_value() > 0 and benign_fixture == 42\n",
+                encoding="utf-8",
+            )
+
+            # Real code references that MUST be selected
+            (root / "tests" / "test_real_call.py").write_text(
+                "from pkg.hooks import stop\n"
+                "def test_call_stop() -> None:\n"
+                "    assert stop() == 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_real_attr.py").write_text(
+                "import pkg.hooks as hooks\n"
+                "def test_attr_cover() -> None:\n"
+                "    assert hooks.cover() == 2\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_monkeypatch_obj.py").write_text(
+                "import pkg.hooks as hooks\n"
+                "def test_mp_obj(monkeypatch) -> None:\n"
+                '    monkeypatch.setattr(hooks, "stop", lambda: 9)\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_monkeypatch_dotted.py").write_text(
+                "def test_mp_dotted(monkeypatch) -> None:\n"
+                '    monkeypatch.setattr("pkg.hooks.cover", lambda: 9)\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_mock_patch.py").write_text(
+                "from unittest import mock\n"
+                "def test_patch_stop() -> None:\n"
+                '    with mock.patch("pkg.hooks.stop", return_value=7):\n'
+                "        assert True\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_real_fit.py").write_text(
+                "from pkg.hooks import Runner\n"
+                "def test_fit() -> None:\n"
+                "    assert Runner().fit(3) == 4\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_patch_object_fit.py").write_text(
+                "from unittest.mock import patch\n"
+                "from pkg.hooks import Runner\n"
+                "def test_patch_fit() -> None:\n"
+                '    with patch.object(Runner, "fit", return_value=99):\n'
+                "        assert True\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            plan_stop = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 1", "return 10"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(
+                plan_stop.selected,
+                (
+                    "tests/test_mock_patch.py",
+                    "tests/test_monkeypatch_obj.py",
+                    "tests/test_real_call.py",
+                ),
+            )
+
+            plan_cover = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 2", "return 20"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(
+                plan_cover.selected,
+                (
+                    "tests/test_monkeypatch_dotted.py",
+                    "tests/test_real_attr.py",
+                ),
+            )
+
+            plan_fit = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return x + 1", "return x + 2"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(
+                plan_fit.selected,
+                (
+                    "tests/test_patch_object_fit.py",
+                    "tests/test_real_fit.py",
+                ),
+            )
+
+            # Verify direct extract_code_references details (slices, usefixtures, replacement values)
+            refs = extract_code_references(
+                "import pytest\n"
+                "@pytest.mark.usefixtures('shared_env', 'temp_dir')\n"
+                "def test_fn(monkeypatch):\n"
+                "    val = Outer.Inner.method()\n"
+                '    monkeypatch.setattr("pkg.hooks.MODE", "prose_only_value")\n'
+            )
+            self.assertIsInstance(refs, CodeReferences)
+            self.assertIn("shared_env", refs.idents)
+            self.assertIn("temp_dir", refs.idents)
+            self.assertIn("Outer.Inner", refs.dotted)
+            self.assertIn("Inner.method", refs.dotted)
+            self.assertIn("Outer.Inner.method", refs.dotted)
+            self.assertIn("hooks.MODE", refs.dotted)
+            self.assertNotIn("prose_only_value", refs.idents)
+            self.assertNotIn("test_fn", refs.idents)
+
+    def test_syntax_error_test_file_fallback_strips_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+
+            hooks_base = (
+                "def stop() -> int:\n"
+                "    return 1\n\n"
+                "def cover() -> int:\n"
+                "    return 2\n\n"
+                "def active_hook() -> int:\n"
+                "    return 3\n\n"
+                "def patched_hook() -> int:\n"
+                "    return 4\n"
+            )
+            (root / "src" / "pkg" / "hooks.py").write_text(hooks_base, encoding="utf-8")
+
+            # Broken test file with SyntaxError: docstrings/comments/strings mention stop and cover
+            # both before and after the syntax error line, while executable code calls active_hook().
+            (root / "tests" / "test_broken_syntax.py").write_text(
+                '"""Module docstring mentioning stop, cover, and obj.fit(1)."""\n'
+                "# Leading comment with stop and cover\n"
+                "def test_broken(monkeypatch):\n"
+                '    monkeypatch.setattr(hooks, "patched_hook", lambda: 9)\n'
+                "    assert active_hook( == 3\n"
+                "    # Trailing comment after syntax error mentioning stop and cover\n"
+                '    note = r"trailing prose stop and cover .fit("\n',
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            plan_stop = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 1", "return 11"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_stop.selected, ())
+
+            plan_cover = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 2", "return 22"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_cover.selected, ())
+
+            plan_active = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 3", "return 33"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_active.selected, ("tests/test_broken_syntax.py",))
+
+            plan_patched = select_tests_for_changes(
+                root,
+                {"src/pkg/hooks.py": (hooks_base, hooks_base.replace("return 4", "return 44"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_patched.selected, ("tests/test_broken_syntax.py",))
 
 
 if __name__ == "__main__":

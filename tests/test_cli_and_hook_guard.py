@@ -275,6 +275,59 @@ class TestCliAndHookGuard(unittest.TestCase):
                 resp = _check_agy(cmd)
                 self.assertEqual(resp.get("decision"), "deny", msg=f"Expected deny for: {cmd}")
 
+    def test_cli_discount_base_failures_flag_and_config_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _setup_repo(repo, enforce_hook=False)
+
+            # Commit a pre-existing failing test on main
+            test_path = repo / "tests" / "test_mathmod.py"
+            test_path.write_text(
+                test_path.read_text(encoding="utf-8")
+                + "\n"
+                + "    def test_preexisting_failure(self) -> None:\n"
+                + "        self.assertEqual(1, 99)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_mathmod.py", check=True)
+            run_git(repo, "commit", "-m", "add preexisting failing test", check=True)
+
+            # Without flag or config -> FAIL
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = cli_main(["feature/clean", "--json", "--cwd", str(repo)])
+            self.assertEqual(rc_fail, 1)
+            fail_data = json.loads(buf.getvalue())
+            self.assertEqual(fail_data["status"], "FAIL")
+            self.assertEqual(fail_data["discounted_failures"], [])
+
+            # With --discount-base-failures --json -> PASS with discounted_failures populated
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_flag = cli_main(
+                    ["feature/clean", "--discount-base-failures", "--json", "--cwd", str(repo)]
+                )
+            self.assertEqual(rc_flag, 0)
+            flag_data = json.loads(buf.getvalue())
+            self.assertEqual(flag_data["status"], "PASS")
+            self.assertEqual(flag_data["failures"], [])
+            self.assertEqual(len(flag_data["discounted_failures"]), 1)
+            self.assertIn("DISCOUNTED BASE FAILURE:", flag_data["discounted_failures"][0])
+            self.assertIn("test_preexisting_failure", flag_data["discounted_failures"][0])
+
+            # With config-file "discount_base_failures": true and CLI flag omitted -> PASS + human output
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"min_free_ram_gb": 0.01, "discount_base_failures": True}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_cfg = cli_main(["feature/clean", "--cwd", str(repo)])
+            self.assertEqual(rc_cfg, 0)
+            human_out = buf.getvalue()
+            self.assertIn("  ~ DISCOUNTED BASE FAILURE:", human_out)
+            self.assertIn("MERGE GATE PASSED", human_out)
+
 
 if __name__ == "__main__":
     unittest.main()

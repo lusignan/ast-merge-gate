@@ -20,7 +20,21 @@ _DOTTED_RE = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*)(?=\.([A-Za-z_][A-Za-z0-9_]*)\b)",
     re.ASCII,
 )
+_DOTTED_CHAIN_RE = re.compile(
+    r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b",
+    re.ASCII,
+)
+_TARGET_STR_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$",
+    re.ASCII,
+)
+_PRECEDING_CALL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
+    re.ASCII,
+)
+_KW_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=$", re.ASCII)
 _FROM_HEADER_RE = re.compile(r"^from[ \t]+(\.*[A-Za-z_][A-Za-z0-9_.]*|\.+)[ \t]+import[ \t]+(.*)$")
+_STRING_PREFIXES: frozenset[str] = frozenset({"r", "u", "b", "f", "fr", "rf", "br", "rb"})
 
 _SKIP_WALK_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -70,9 +84,554 @@ class SelectionPlan(Mapping[str, tuple[str, ...]]):
 
 
 @dataclass(frozen=True)
+class CodeReferences:
+    """Actual code symbol references extracted from a Python source file or AST."""
+
+    idents: frozenset[str]
+    short_calls: frozenset[str]
+    dotted: frozenset[str]
+    imported_modules: frozenset[str]
+
+
+@dataclass(frozen=True)
 class _HelperTarget:
     helper_sym: str | None
     helper_mods: tuple[str, ...]
+
+
+class _CallFrame:
+    __slots__ = ("arg0_buf", "arg_index", "cur_buf", "kind", "kw_name", "opener", "saw_arg0_str")
+
+    def __init__(self, opener: str, kind: str | None) -> None:
+        self.opener = opener
+        self.kind = kind
+        self.arg_index = 0
+        self.saw_arg0_str = False
+        self.kw_name: str | None = None
+        self.arg0_buf: list[str] = []
+        self.cur_buf: list[str] = []
+
+
+def _add_dotted_slices(parts: Sequence[str], dotted: set[str]) -> None:
+    n = len(parts)
+    for i in range(n - 1):
+        acc = parts[i]
+        for j in range(i + 1, n):
+            acc = f"{acc}.{parts[j]}"
+            dotted.add(acc)
+
+
+def _add_module_suffixes(segs: Sequence[str], imported_modules: set[str]) -> None:
+    for idx in range(len(segs)):
+        imported_modules.add(".".join(segs[idx:]))
+
+
+def _record_target_string(
+    raw: str,
+    owner_hint: str | None,
+    idents: set[str],
+    dotted: set[str],
+    imported_modules: set[str],
+) -> None:
+    if _TARGET_STR_RE.match(raw) is None:
+        return
+    if "." not in raw:
+        if len(raw) >= 4:
+            idents.add(raw)
+        if owner_hint:
+            dotted.add(f"{owner_hint}.{raw}")
+        return
+    parts = raw.split(".")
+    for seg in parts:
+        if len(seg) >= 4:
+            idents.add(seg)
+    _add_dotted_slices(parts, dotted)
+    _add_module_suffixes(parts[:-1], imported_modules)
+
+
+def _expr_owner_hint(expr: ast.expr | None) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _expr_str_const(expr: ast.expr | None) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return None
+
+
+def _extract_call_target_strings(
+    node: ast.Call,
+    idents: set[str],
+    dotted: set[str],
+    imported_modules: set[str],
+) -> None:
+    func = node.func
+    args = node.args
+
+    if isinstance(func, ast.Attribute):
+        attr = func.attr
+        if attr in ("setattr", "delattr"):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None} if node.keywords else {}
+            owner_hint = _expr_owner_hint(args[0] if args else kw_map.get("target"))
+            s0 = _expr_str_const(args[0]) if args else None
+            if s0 is not None and (len(args) >= 2 or attr == "delattr" or "value" in kw_map):
+                _record_target_string(s0, None, idents, dotted, imported_modules)
+            elif len(args) >= 2:
+                s1 = _expr_str_const(args[1])
+                if s1 is not None:
+                    _record_target_string(s1, owner_hint, idents, dotted, imported_modules)
+            if kw_map:
+                if s0 is None:
+                    st = _expr_str_const(kw_map.get("target"))
+                    if st is not None:
+                        _record_target_string(st, None, idents, dotted, imported_modules)
+                sn = _expr_str_const(kw_map.get("name"))
+                if sn is not None:
+                    _record_target_string(sn, owner_hint, idents, dotted, imported_modules)
+            return
+
+        if attr == "patch":
+            s0 = _expr_str_const(args[0]) if args else None
+            if s0 is not None:
+                _record_target_string(s0, None, idents, dotted, imported_modules)
+            elif node.keywords:
+                for kw in node.keywords:
+                    if kw.arg == "target":
+                        st = _expr_str_const(kw.value)
+                        if st is not None:
+                            _record_target_string(st, None, idents, dotted, imported_modules)
+                        break
+            return
+
+        if attr == "object" and (
+            (isinstance(func.value, ast.Name) and func.value.id == "patch")
+            or (isinstance(func.value, ast.Attribute) and func.value.attr == "patch")
+        ):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None} if node.keywords else {}
+            owner_hint = _expr_owner_hint(args[0] if args else kw_map.get("target"))
+            s1 = _expr_str_const(args[1]) if len(args) >= 2 else None
+            if s1 is not None:
+                _record_target_string(s1, owner_hint, idents, dotted, imported_modules)
+            else:
+                sa = _expr_str_const(kw_map.get("attribute"))
+                if sa is not None:
+                    _record_target_string(sa, owner_hint, idents, dotted, imported_modules)
+            return
+
+        if attr == "usefixtures":
+            for arg in args:
+                sa = _expr_str_const(arg)
+                if sa is not None:
+                    _record_target_string(sa, None, idents, dotted, imported_modules)
+            return
+        return
+
+    if isinstance(func, ast.Name):
+        fname = func.id
+        if fname in ("setattr", "getattr", "hasattr", "delattr"):
+            if len(args) >= 2:
+                s1 = _expr_str_const(args[1])
+                if s1 is not None:
+                    _record_target_string(s1, _expr_owner_hint(args[0]), idents, dotted, imported_modules)
+            return
+
+        if fname == "patch":
+            s0 = _expr_str_const(args[0]) if args else None
+            if s0 is not None:
+                _record_target_string(s0, None, idents, dotted, imported_modules)
+            elif node.keywords:
+                for kw in node.keywords:
+                    if kw.arg == "target":
+                        st = _expr_str_const(kw.value)
+                        if st is not None:
+                            _record_target_string(st, None, idents, dotted, imported_modules)
+                        break
+            return
+
+        if fname == "usefixtures":
+            for arg in args:
+                sa = _expr_str_const(arg)
+                if sa is not None:
+                    _record_target_string(sa, None, idents, dotted, imported_modules)
+            return
+
+
+def _unwind_attr_chain(node: ast.Attribute) -> list[str] | None:
+    parts: list[str] = [node.attr]
+    cur: ast.expr = node.value
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _extract_from_ast(tree: ast.AST) -> CodeReferences:
+    """Walk ``tree`` collecting only executable code references while ignoring comments/strings."""
+    idents: set[str] = set()
+    short_calls: set[str] = set()
+    dotted: set[str] = set()
+    imported_modules: set[str] = set()
+
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+
+        if isinstance(node, ast.Name):
+            if len(node.id) >= 4:
+                idents.add(node.id)
+            continue
+
+        if isinstance(node, ast.Constant):
+            continue
+
+        if isinstance(node, ast.Attribute):
+            chain = _unwind_attr_chain(node)
+            if chain is not None:
+                for seg in chain:
+                    if len(seg) >= 4:
+                        idents.add(seg)
+                _add_dotted_slices(chain, dotted)
+            else:
+                if len(node.attr) >= 4:
+                    idents.add(node.attr)
+                stack.append(node.value)
+            continue
+
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and 1 <= len(func.attr) <= 3:
+                short_calls.add(func.attr)
+            _extract_call_target_strings(node, idents, dotted, imported_modules)
+            stack.append(func)
+            stack.extend(node.args)
+            for kw in node.keywords:
+                stack.append(kw.value)
+            continue
+
+        if isinstance(node, ast.arg):
+            if len(node.arg) >= 4:
+                idents.add(node.arg)
+            if node.annotation is not None:
+                stack.append(node.annotation)
+            continue
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not node.name.startswith("test_") and len(node.name) >= 4:
+                idents.add(node.name)
+            stack.extend(ast.iter_child_nodes(node))
+            continue
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                segs = [s for s in alias.name.split(".") if s]
+                _add_module_suffixes(segs, imported_modules)
+                for seg in segs:
+                    if len(seg) >= 4:
+                        idents.add(seg)
+                _add_dotted_slices(segs, dotted)
+                if alias.asname and len(alias.asname) >= 4:
+                    idents.add(alias.asname)
+            continue
+
+        if isinstance(node, ast.ImportFrom):
+            mod_clean = (node.module or "").strip()
+            mod_segs = [s for s in mod_clean.split(".") if s]
+            _add_module_suffixes(mod_segs, imported_modules)
+            for seg in mod_segs:
+                if len(seg) >= 4:
+                    idents.add(seg)
+            _add_dotted_slices(mod_segs, dotted)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                sym = alias.name
+                if len(sym) >= 4:
+                    idents.add(sym)
+                if alias.asname and len(alias.asname) >= 4:
+                    idents.add(alias.asname)
+                if mod_clean:
+                    comb = [*mod_segs, sym]
+                    _add_module_suffixes(comb, imported_modules)
+                    _add_dotted_slices(comb, dotted)
+                else:
+                    imported_modules.add(sym)
+            continue
+
+        stack.extend(ast.iter_child_nodes(node))
+
+    return CodeReferences(
+        idents=frozenset(idents),
+        short_calls=frozenset(short_calls),
+        dotted=frozenset(dotted),
+        imported_modules=frozenset(imported_modules),
+    )
+
+
+def _classify_call_name(call_expr: str) -> str | None:
+    if call_expr == "patch.object" or call_expr.endswith(".patch.object"):
+        return "patch_object"
+    if call_expr.endswith(".setattr"):
+        return "attr_setattr"
+    if call_expr.endswith(".delattr"):
+        return "attr_delattr"
+    if call_expr in ("setattr", "getattr", "hasattr", "delattr"):
+        return "bare_attr"
+    if call_expr == "patch" or call_expr.endswith(".patch"):
+        return "patch"
+    if call_expr == "usefixtures" or call_expr.endswith(".usefixtures"):
+        return "usefixtures"
+    return None
+
+
+def _owner_hint_from_text(raw_arg0: str) -> str | None:
+    cleaned = raw_arg0.strip()
+    if not cleaned or _TARGET_STR_RE.match(cleaned) is None:
+        return None
+    return cleaned.rsplit(".", 1)[-1]
+
+
+def _capture_call_frame_string(
+    frame: _CallFrame,
+    raw_inner: str,
+    targets: list[tuple[str, str | None]],
+) -> None:
+    kind = frame.kind
+    if kind is None or _TARGET_STR_RE.match(raw_inner) is None:
+        return
+    if kind in ("attr_setattr", "attr_delattr"):
+        if frame.kw_name is None:
+            if frame.arg_index == 0:
+                targets.append((raw_inner, None))
+                frame.saw_arg0_str = True
+            elif frame.arg_index == 1 and not frame.saw_arg0_str:
+                targets.append((raw_inner, _owner_hint_from_text("".join(frame.arg0_buf))))
+        elif frame.kw_name == "name":
+            targets.append((raw_inner, _owner_hint_from_text("".join(frame.arg0_buf))))
+        elif frame.kw_name == "target":
+            targets.append((raw_inner, None))
+        return
+    if kind == "bare_attr":
+        if frame.kw_name is None and frame.arg_index == 1:
+            targets.append((raw_inner, _owner_hint_from_text("".join(frame.arg0_buf))))
+        return
+    if kind == "patch":
+        if (frame.kw_name is None and frame.arg_index == 0) or frame.kw_name == "target":
+            targets.append((raw_inner, None))
+        return
+    if kind == "patch_object":
+        if (frame.kw_name is None and frame.arg_index == 1) or frame.kw_name == "attribute":
+            targets.append((raw_inner, _owner_hint_from_text("".join(frame.arg0_buf))))
+        return
+    if kind == "usefixtures" and frame.kw_name is None:
+        targets.append((raw_inner, None))
+
+
+def _strip_comments_and_strings_preserving_targets(
+    text: str,
+) -> tuple[str, list[tuple[str, str | None]]]:
+    """Deterministic Python lexical scrubber stripping comments and prose strings.
+
+    Replaces ``#...`` comments and all string literals (single/double/triple-quoted,
+    with escape handling and string prefixes such as ``r``/``f``/``b``/``u``/``rf``)
+    with spaces while preserving newlines and capturing string target literals passed
+    to dynamic reflection/patching calls.
+    """
+    out: list[str] = []
+    targets: list[tuple[str, str | None]] = []
+    frames: list[_CallFrame] = []
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch in ("'", '"'):
+            prefix = ""
+            p_len = 0
+            if (
+                len(out) >= 2
+                and (out[-2] + out[-1]).lower() in _STRING_PREFIXES
+                and (len(out) == 2 or not (out[-3].isalnum() or out[-3] == "_"))
+            ):
+                p_len = 2
+                prefix = (out[-2] + out[-1]).lower()
+            elif (
+                len(out) >= 1
+                and out[-1].lower() in _STRING_PREFIXES
+                and (len(out) == 1 or not (out[-2].isalnum() or out[-2] == "_"))
+            ):
+                p_len = 1
+                prefix = out[-1].lower()
+
+            if p_len:
+                out[-p_len:] = [" "] * p_len
+                if frames and frames[-1].kind is not None:
+                    top_p = frames[-1]
+                    if len(top_p.cur_buf) >= p_len:
+                        del top_p.cur_buf[-p_len:]
+                    if (
+                        (top_p.arg_index == 0 and top_p.kw_name is None)
+                        or top_p.kw_name == "target"
+                    ) and len(top_p.arg0_buf) >= p_len:
+                        del top_p.arg0_buf[-p_len:]
+
+            is_triple = text[i : i + 3] == ch * 3
+            quote = ch * 3 if is_triple else ch
+            q_len = 3 if is_triple else 1
+            out.extend(" " * q_len)
+            i += q_len
+            inner_start = i
+
+            if is_triple:
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                        i += 2
+                        continue
+                    if text[i : i + 3] == quote:
+                        inner_end = i
+                        out.extend("   ")
+                        i += 3
+                        break
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                else:
+                    inner_end = i
+            else:
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                        i += 2
+                        continue
+                    if text[i] == ch:
+                        inner_end = i
+                        out.append(" ")
+                        i += 1
+                        break
+                    if text[i] == "\n":
+                        inner_end = i
+                        out.append("\n")
+                        i += 1
+                        break
+                    out.append(" ")
+                    i += 1
+                else:
+                    inner_end = i
+
+            if frames and frames[-1].kind is not None and "f" not in prefix and "b" not in prefix:
+                _capture_call_frame_string(frames[-1], text[inner_start:inner_end], targets)
+            continue
+
+        if ch in ("(", "[", "{"):
+            kind: str | None = None
+            if ch == "(":
+                tail = "".join(out[-128:])
+                m = _PRECEDING_CALL_RE.search(tail)
+                if m is not None:
+                    kind = _classify_call_name(m.group(1))
+            if frames and frames[-1].kind is not None:
+                parent = frames[-1]
+                parent.cur_buf.append(ch)
+                if (parent.arg_index == 0 and parent.kw_name is None) or parent.kw_name == "target":
+                    parent.arg0_buf.append(ch)
+            frames.append(_CallFrame(ch, kind))
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch in (")", "]", "}"):
+            expected = {"(": ")", "[": "]", "{": "}"}
+            if frames and expected.get(frames[-1].opener) == ch:
+                frames.pop()
+            out.append(ch)
+            i += 1
+            continue
+
+        if frames and frames[-1].kind is not None:
+            top = frames[-1]
+            if ch == ",":
+                top.arg_index += 1
+                top.kw_name = None
+                top.cur_buf.clear()
+            elif ch == "=":
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
+                if prev_ch not in ("=", "!", "<", ">", ":") and next_ch != "=":
+                    m_kw = _KW_ASSIGN_RE.search("".join(top.cur_buf) + "=")
+                    if m_kw is not None:
+                        top.kw_name = m_kw.group(1)
+                        top.cur_buf.clear()
+                        if top.arg_index == 0:
+                            top.arg0_buf.clear()
+                    else:
+                        top.cur_buf.append(ch)
+                else:
+                    top.cur_buf.append(ch)
+            else:
+                top.cur_buf.append(ch)
+                if (top.arg_index == 0 and top.kw_name is None) or top.kw_name == "target":
+                    top.arg0_buf.append(ch)
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out), targets
+
+
+def _extract_from_broken_source(text: str) -> CodeReferences:
+    """Fallback reference extractor for Python files with syntax errors."""
+    scrubbed, captured_targets = _strip_comments_and_strings_preserving_targets(text)
+    idents: set[str] = set(_IDENT_RE.findall(scrubbed))
+    short_calls: set[str] = set()
+    dotted: set[str] = set()
+    imported_modules: set[str] = set()
+
+    if "(" in scrubbed and "." in scrubbed:
+        short_calls.update(_SHORT_CALL_RE.findall(scrubbed))
+    if "." in scrubbed:
+        for left, right in _DOTTED_RE.findall(scrubbed):
+            dotted.add(f"{left}.{right}")
+        for chain in _DOTTED_CHAIN_RE.findall(scrubbed):
+            _add_dotted_slices(chain.split("."), dotted)
+    if "import" in scrubbed:
+        imp_mods, imp_dotted = _extract_imports(scrubbed)
+        imported_modules.update(imp_mods)
+        dotted.update(imp_dotted)
+
+    for raw_target, owner_hint in captured_targets:
+        _record_target_string(raw_target, owner_hint, idents, dotted, imported_modules)
+
+    return CodeReferences(
+        idents=frozenset(idents),
+        short_calls=frozenset(short_calls),
+        dotted=frozenset(dotted),
+        imported_modules=frozenset(imported_modules),
+    )
+
+
+def extract_code_references(text: str) -> CodeReferences:
+    """Extract executable code symbol references while ignoring comments, docstrings, and prose strings."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return _extract_from_broken_source(text)
+    return _extract_from_ast(tree)
 
 
 def _helper_module_aliases(rel_posix: str) -> tuple[str, ...]:
@@ -123,8 +682,8 @@ def _extract_imports(text: str) -> tuple[set[str], set[str]]:
                 if not mod:
                     continue
                 segs = [s for s in mod.split(".") if s]
-                for idx in range(len(segs)):
-                    imported_modules.add(".".join(segs[idx:]))
+                _add_module_suffixes(segs, imported_modules)
+                _add_dotted_slices(segs, imported_dotted)
             continue
 
         if not stripped.startswith(("from ", "from\t")):
@@ -163,9 +722,8 @@ def _extract_imports(text: str) -> tuple[set[str], set[str]]:
 
         mod_clean = mod_raw.lstrip(".")
         mod_segs = [s for s in mod_clean.split(".") if s]
-        for idx in range(len(mod_segs)):
-            imported_modules.add(".".join(mod_segs[idx:]))
-        mod_leaf = mod_segs[-1] if mod_segs else ""
+        _add_module_suffixes(mod_segs, imported_modules)
+        _add_dotted_slices(mod_segs, imported_dotted)
 
         for comma_chunk in names_raw.split(","):
             chunk = comma_chunk.strip()
@@ -175,14 +733,11 @@ def _extract_imports(text: str) -> tuple[set[str], set[str]]:
             if not sym or not sym.isidentifier():
                 continue
             if mod_clean:
-                combined = f"{mod_clean}.{sym}"
-                c_segs = combined.split(".")
-                for idx in range(len(c_segs)):
-                    imported_modules.add(".".join(c_segs[idx:]))
+                comb = [*mod_segs, sym]
+                _add_module_suffixes(comb, imported_modules)
+                _add_dotted_slices(comb, imported_dotted)
             else:
                 imported_modules.add(sym)
-            if mod_leaf:
-                imported_dotted.add(f"{mod_leaf}.{sym}")
 
     return imported_modules, imported_dotted
 
@@ -250,7 +805,7 @@ def _read_files_ordered(items: Sequence[tuple[str, str]]) -> list[tuple[str, str
 
 
 class SelectorIndex:
-    """Single-pass inverted token & 1-hop helper graph index over a repository's test suite."""
+    """Single-pass AST code-reference & 1-hop helper graph index over a repository's test suite."""
 
     def __init__(
         self,
@@ -260,7 +815,6 @@ class SelectorIndex:
         short_call_to_tests: dict[str, set[str]],
         dotted_to_tests: dict[str, set[str]],
         module_import_to_tests: dict[str, set[str]],
-        test_contents: dict[str, str],
         helper_ident_targets: dict[str, set[_HelperTarget]],
         helper_short_call_targets: dict[str, set[_HelperTarget]],
         helper_dotted_targets: dict[str, set[_HelperTarget]],
@@ -272,7 +826,6 @@ class SelectorIndex:
         self.short_call_to_tests = short_call_to_tests
         self.dotted_to_tests = dotted_to_tests
         self.module_import_to_tests = module_import_to_tests
-        self.test_contents = test_contents
         self.helper_ident_targets = helper_ident_targets
         self.helper_short_call_targets = helper_short_call_targets
         self.helper_dotted_targets = helper_dotted_targets
@@ -297,24 +850,17 @@ class SelectorIndex:
         short_call_to_tests: dict[str, set[str]] = defaultdict(set)
         dotted_to_tests: dict[str, set[str]] = defaultdict(set)
         module_import_to_tests: dict[str, set[str]] = defaultdict(set)
-        test_contents: dict[str, str] = {}
 
         for rel, text in _read_files_ordered(test_files_list):
-            test_contents[rel] = text
-            for tok in set(_IDENT_RE.findall(text)):
+            refs = extract_code_references(text)
+            for tok in refs.idents:
                 ident_to_tests[tok].add(rel)
-            if "(" in text and "." in text:
-                for short_tok in set(_SHORT_CALL_RE.findall(text)):
-                    short_call_to_tests[short_tok].add(rel)
-            if "." in text:
-                for left, right in set(_DOTTED_RE.findall(text)):
-                    dotted_to_tests[f"{left}.{right}"].add(rel)
-            if "import" in text:
-                imp_mods, imp_dotted = _extract_imports(text)
-                for mod in imp_mods:
-                    module_import_to_tests[mod].add(rel)
-                for pair in imp_dotted:
-                    dotted_to_tests[pair].add(rel)
+            for short_tok in refs.short_calls:
+                short_call_to_tests[short_tok].add(rel)
+            for pair in refs.dotted:
+                dotted_to_tests[pair].add(rel)
+            for mod in refs.imported_modules:
+                module_import_to_tests[mod].add(rel)
 
         helper_ident_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
         helper_short_call_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
@@ -331,12 +877,7 @@ class SelectorIndex:
                 broken_helpers.append(rel)
                 continue
 
-            lines = text.splitlines(keepends=True)
             for stmt in tree.body:
-                start = max(0, (stmt.lineno - 1))
-                end = stmt.end_lineno if stmt.end_lineno is not None else stmt.lineno
-                snippet = "".join(lines[start:end])
-
                 targets: list[_HelperTarget] = []
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     targets.append(_HelperTarget(helper_sym=stmt.name, helper_mods=aliases))
@@ -357,19 +898,13 @@ class SelectorIndex:
                 else:
                     targets.append(_HelperTarget(helper_sym=None, helper_mods=aliases))
 
-                idents = set(_IDENT_RE.findall(snippet))
-                short_calls = set(_SHORT_CALL_RE.findall(snippet))
-                dotted_pairs = {f"{left}.{right}" for left, right in _DOTTED_RE.findall(snippet)}
-                if "import" in snippet:
-                    _, imp_dotted = _extract_imports(snippet)
-                    dotted_pairs.update(imp_dotted)
-
+                refs = _extract_from_ast(stmt)
                 for target in targets:
-                    for tok in idents:
+                    for tok in refs.idents:
                         helper_ident_targets[tok].add(target)
-                    for short_tok in short_calls:
+                    for short_tok in refs.short_calls:
                         helper_short_call_targets[short_tok].add(target)
-                    for pair in dotted_pairs:
+                    for pair in refs.dotted:
                         helper_dotted_targets[pair].add(target)
 
         return cls(
@@ -378,7 +913,6 @@ class SelectorIndex:
             short_call_to_tests=dict(short_call_to_tests),
             dotted_to_tests=dict(dotted_to_tests),
             module_import_to_tests=dict(module_import_to_tests),
-            test_contents=test_contents,
             helper_ident_targets=dict(helper_ident_targets),
             helper_short_call_targets=dict(helper_short_call_targets),
             helper_dotted_targets=dict(helper_dotted_targets),
@@ -388,24 +922,14 @@ class SelectorIndex:
 
     def _direct_tests_for_symbol(self, sym: str) -> set[str]:
         if "." in sym:
-            parts = sym.split(".")
-            if len(parts) == 2:
-                return set(self.dotted_to_tests.get(sym, ()))
-            tail_pair = f"{parts[-2]}.{parts[-1]}"
-            candidates = self.dotted_to_tests.get(tail_pair, set())
-            if not candidates:
-                return set()
-            exact_pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])")
-            return {t for t in candidates if exact_pat.search(self.test_contents.get(t, "")) is not None}
+            return set(self.dotted_to_tests.get(sym, ()))
         if len(sym) >= 4:
             return set(self.ident_to_tests.get(sym, ()))
         return set(self.short_call_to_tests.get(sym, ()))
 
     def _helper_targets_for_symbol(self, sym: str) -> set[_HelperTarget]:
         if "." in sym:
-            parts = sym.split(".")
-            key = sym if len(parts) == 2 else f"{parts[-2]}.{parts[-1]}"
-            return set(self.helper_dotted_targets.get(key, ()))
+            return set(self.helper_dotted_targets.get(sym, ()))
         if len(sym) >= 4:
             return set(self.helper_ident_targets.get(sym, ()))
         return set(self.helper_short_call_targets.get(sym, ()))

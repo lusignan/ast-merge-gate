@@ -30,6 +30,7 @@ from .runner import (
     GateRunReport,
     TestFileResult,
     available_ram_gb,
+    baseline_compare,
     build_test_env,
     check_active_drivers,
     detect_new_skips,
@@ -41,8 +42,10 @@ from .runner import (
     write_merge_receipt,
 )
 from .selector import (
+    CodeReferences,
     SelectionPlan,
     SelectorIndex,
+    extract_code_references,
     select_tests_for_changes,
     select_tests_from_symbols,
 )
@@ -70,6 +73,7 @@ __all__ = [
     "DEFAULT_SOURCE_GLOBS",
     "DEFAULT_TEST_ENV",
     "DEFAULT_TEST_GLOBS",
+    "CodeReferences",
     "GateRunReport",
     "GuardDecision",
     "MergeConflictError",
@@ -82,6 +86,7 @@ __all__ = [
     "WorktreeError",
     "__version__",
     "available_ram_gb",
+    "baseline_compare",
     "build_test_env",
     "changed_symbols",
     "check_active_drivers",
@@ -96,6 +101,7 @@ __all__ = [
     "evaluate_ruled_failing",
     "evaluate_shell_command",
     "execute_test_plan",
+    "extract_code_references",
     "extract_units",
     "format_hook_response",
     "has_pytest",

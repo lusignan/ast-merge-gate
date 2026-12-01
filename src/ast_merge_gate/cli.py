@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import time
 from collections.abc import Sequence
@@ -68,6 +69,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum number of isolated test file subprocesses to run in parallel.",
     )
     parser.add_argument(
+        "--discount-base-failures",
+        action="store_true",
+        default=False,
+        help="Discount unexempted test failures that already fail identically on the baseline ref.",
+    )
+    parser.add_argument(
         "--json",
         dest="json_output",
         action="store_true",
@@ -122,6 +129,7 @@ def run_gate(
     list_only: bool = False,
     jobs: int | None = None,
     force_unittest: bool = False,
+    discount_base_failures: bool | None = None,
 ) -> GateRunReport:
     """Execute the full ast-merge-gate workflow and return a structured :class:`GateRunReport`."""
     t0 = time.monotonic()
@@ -156,6 +164,8 @@ def run_gate(
         )
 
     cfg = load_config(repo_root)
+    if discount_base_failures is not None:
+        cfg = dataclasses.replace(cfg, discount_base_failures=discount_base_failures)
 
     if not list_only:
         safety_err = _check_preflight_safety(repo_root, cfg)
@@ -213,7 +223,7 @@ def run_gate(
                 diff_sha256=diff_sha,
             )
 
-        results, failures, exempted, notices, new_skips = execute_test_plan(
+        results, failures, exempted, discounted, notices, new_skips = execute_test_plan(
             repo_root,
             repo_root,
             plan,
@@ -231,6 +241,7 @@ def run_gate(
                 results=tuple(results),
                 failures=tuple(failures),
                 exempted_failures=tuple(exempted),
+                discounted_failures=tuple(discounted),
                 notices=tuple(notices),
                 new_skips=tuple(new_skips),
                 missing_always_run=plan.missing_always_run,
@@ -255,6 +266,7 @@ def run_gate(
             plan=plan,
             results=tuple(results),
             exempted_failures=tuple(exempted),
+            discounted_failures=tuple(discounted),
             notices=tuple(notices),
             elapsed_s=elapsed,
             receipt_written=str(receipt_file),
@@ -314,7 +326,7 @@ def run_gate(
                 diff_sha256=diff_sha,
             )
 
-        results, failures, exempted, notices, new_skips = execute_test_plan(
+        results, failures, exempted, discounted, notices, new_skips = execute_test_plan(
             repo_root,
             repo_root,
             plan,
@@ -332,6 +344,7 @@ def run_gate(
                 results=tuple(results),
                 failures=tuple(failures),
                 exempted_failures=tuple(exempted),
+                discounted_failures=tuple(discounted),
                 notices=tuple(notices),
                 new_skips=tuple(new_skips),
                 missing_always_run=plan.missing_always_run,
@@ -355,6 +368,7 @@ def run_gate(
             plan=plan,
             results=tuple(results),
             exempted_failures=tuple(exempted),
+            discounted_failures=tuple(discounted),
             notices=tuple(notices),
             elapsed_s=elapsed,
             receipt_written=str(receipt_file),
@@ -387,7 +401,7 @@ def run_gate(
                     diff_sha256=diff_sha,
                 )
 
-            results, failures, exempted, notices, new_skips = execute_test_plan(
+            results, failures, exempted, discounted, notices, new_skips = execute_test_plan(
                 wt.path,
                 repo_root,
                 plan,
@@ -427,6 +441,7 @@ def run_gate(
             results=tuple(results),
             failures=tuple(failures),
             exempted_failures=tuple(exempted),
+            discounted_failures=tuple(discounted),
             notices=tuple(notices),
             new_skips=tuple(new_skips),
             missing_always_run=plan.missing_always_run,
@@ -451,6 +466,7 @@ def run_gate(
         plan=plan,
         results=tuple(results),
         exempted_failures=tuple(exempted),
+        discounted_failures=tuple(discounted),
         notices=tuple(notices),
         elapsed_s=elapsed,
         receipt_written=str(receipt_file),
@@ -492,6 +508,8 @@ def _format_human_report(report: GateRunReport) -> str:
         )
     for ex in report.exempted_failures:
         lines.append(f"  ~ {ex}")
+    for disc in report.discounted_failures:
+        lines.append(f"  ~ {disc}")
     for notice in report.notices:
         lines.append(f"  * {notice}")
     for fail in report.failures:
@@ -521,6 +539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         in_place=bool(args.in_place),
         list_only=bool(args.list_only),
         jobs=args.jobs,
+        discount_base_failures=True if args.discount_base_failures else None,
     )
 
     if args.json_output:

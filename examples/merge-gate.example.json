@@ -8,6 +8,7 @@
   "max_parallel_files": 1,
   "per_file_timeout_seconds": 300,
   "fail_on_new_skips": true,
+  "discount_base_failures": false,
   "ignore_symlink_excludes": [
     ".git",
     ".venv",

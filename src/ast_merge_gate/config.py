@@ -60,6 +60,7 @@ class MergeGateConfig:
     max_parallel_files: int = 1
     per_file_timeout_seconds: int = 300
     fail_on_new_skips: bool = True
+    discount_base_failures: bool = False
     ignore_symlink_excludes: tuple[str, ...] = DEFAULT_IGNORE_SYMLINK_EXCLUDES
     test_env: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_TEST_ENV))
     receipt_path: str = ".agents/state/merge_gate_receipt.json"
@@ -637,6 +638,8 @@ def _overlay_layer(state: dict[str, Any], layer: Mapping[str, Any]) -> None:
             state["per_file_timeout_seconds"] = max(1, int(layer["per_file_timeout_seconds"]))
     if "fail_on_new_skips" in layer and isinstance(layer["fail_on_new_skips"], bool):
         state["fail_on_new_skips"] = layer["fail_on_new_skips"]
+    if "discount_base_failures" in layer and isinstance(layer["discount_base_failures"], bool):
+        state["discount_base_failures"] = layer["discount_base_failures"]
     if "ignore_symlink_excludes" in layer:
         state["ignore_symlink_excludes"] = _as_str_tuple(
             layer["ignore_symlink_excludes"],
@@ -676,6 +679,7 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         "max_parallel_files": 1,
         "per_file_timeout_seconds": 300,
         "fail_on_new_skips": True,
+        "discount_base_failures": False,
         "ignore_symlink_excludes": DEFAULT_IGNORE_SYMLINK_EXCLUDES,
         "test_env": dict(DEFAULT_TEST_ENV),
         "receipt_path": ".agents/state/merge_gate_receipt.json",
@@ -702,6 +706,7 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         max_parallel_files=state["max_parallel_files"],
         per_file_timeout_seconds=state["per_file_timeout_seconds"],
         fail_on_new_skips=state["fail_on_new_skips"],
+        discount_base_failures=state["discount_base_failures"],
         ignore_symlink_excludes=state["ignore_symlink_excludes"],
         test_env=state["test_env"],
         receipt_path=state["receipt_path"],

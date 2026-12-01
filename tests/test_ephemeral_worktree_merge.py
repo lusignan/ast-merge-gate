@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from ast_merge_gate.cli import run_gate
+from ast_merge_gate.runner import has_pytest
 from ast_merge_gate.worktree import run_git
 
 
@@ -318,6 +319,310 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                 finally:
                     child.terminate()
                     child.wait(timeout=5)
+
+    def test_discount_base_failures_false_vs_true_and_mixed_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Commit a pre-existing failing test on main alongside test_total_and_cache_link
+            calc_test_path = repo / "tests" / "test_calc.py"
+            calc_test_with_broken = (
+                calc_test_path.read_text(encoding="utf-8")
+                + "\n"
+                + "    def test_preexisting_broken(self) -> None:\n"
+                + "        self.assertEqual(1, 2)\n"
+            )
+            calc_test_path.write_text(calc_test_with_broken, encoding="utf-8")
+            run_git(repo, "add", "tests/test_calc.py", check=True)
+            run_git(repo, "commit", "-m", "add preexisting failing test on main", check=True)
+
+            # Branch 1: clean edit to compute_total preserving test_total_and_cache_link
+            run_git(repo, "checkout", "-b", "feat-clean-edit", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "def compute_total(x: int) -> int:\n    return (x + 2) - 1\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", check=True)
+            run_git(repo, "commit", "-m", "clean equivalent compute_total edit", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            # Default discount_base_failures=False -> FAIL (exit 1), no receipt
+            rep_default = run_gate(cwd=repo, branch="feat-clean-edit", force_unittest=True)
+            self.assertEqual(rep_default.exit_code, 1)
+            self.assertEqual(rep_default.status, "FAIL")
+            self.assertIsNone(rep_default.receipt_written)
+            self.assertEqual(rep_default.discounted_failures, ())
+            self.assertTrue(any("test_preexisting_broken" in f for f in rep_default.failures))
+
+            # With discount_base_failures=True under BOTH pytest and unittest -> PASS, receipt written
+            for force_u in (False, True):
+                receipt_path = repo / ".agents" / "state" / "merge_gate_receipt.json"
+                if receipt_path.exists():
+                    receipt_path.unlink()
+                rep_disc = run_gate(
+                    cwd=repo,
+                    branch="feat-clean-edit",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(
+                    rep_disc.exit_code,
+                    0,
+                    msg=f"force_unittest={force_u} report={rep_disc}",
+                )
+                self.assertEqual(rep_disc.status, "PASS")
+                self.assertIsNotNone(rep_disc.receipt_written)
+                self.assertTrue(
+                    any("DISCOUNTED BASE FAILURE:" in d and "test_preexisting_broken" in d for d in rep_disc.discounted_failures),
+                    msg=f"Expected discounted failure entry, got {rep_disc.discounted_failures}",
+                )
+                self.assertEqual(rep_disc.failures, ())
+                self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+            # Branch 2: mixed regression breaks test_total_and_cache_link (which passed on HEAD)
+            run_git(repo, "checkout", "-b", "feat-mixed-regression", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "def compute_total(x: int) -> int:\n    return x + 99\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", check=True)
+            run_git(repo, "commit", "-m", "break compute_total", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            for force_u in (False, True):
+                rep_mixed = run_gate(
+                    cwd=repo,
+                    branch="feat-mixed-regression",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(rep_mixed.exit_code, 1, msg=f"force_unittest={force_u} report={rep_mixed}")
+                self.assertEqual(rep_mixed.status, "FAIL")
+                self.assertIsNone(rep_mixed.receipt_written)
+                self.assertEqual(len(rep_mixed.discounted_failures), 1)
+                self.assertIn("test_preexisting_broken", rep_mixed.discounted_failures[0])
+                self.assertTrue(any("test_total_and_cache_link" in f for f in rep_mixed.failures))
+                self.assertFalse(any("test_preexisting_broken" in f for f in rep_mixed.failures))
+
+            # Branch 3: clean compute_total + newly introduced skip MUST still fail closed
+            run_git(repo, "checkout", "-b", "feat-new-skip-mixed", check=True)
+            calc_test_path.write_text(
+                calc_test_with_broken.replace(
+                    "    def test_total_and_cache_link(self) -> None:",
+                    "    @unittest.skip('silently disabled on branch')\n"
+                    "    def test_total_and_cache_link(self) -> None:",
+                ),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_calc.py", check=True)
+            run_git(repo, "commit", "-m", "add new skip alongside preexisting failure", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_skip = run_gate(
+                cwd=repo,
+                branch="feat-new-skip-mixed",
+                force_unittest=True,
+                discount_base_failures=True,
+            )
+            self.assertEqual(rep_skip.exit_code, 1)
+            self.assertEqual(rep_skip.status, "FAIL")
+            self.assertIsNone(rep_skip.receipt_written)
+            self.assertEqual(len(rep_skip.discounted_failures), 1)
+            self.assertIn("test_preexisting_broken", rep_skip.discounted_failures[0])
+            self.assertTrue(any("NEW SKIP:" in f for f in rep_skip.failures))
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+    def test_sibling_class_collision_and_import_crash_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Configure test_globs to include both tests/ and root test_*.py so we also test
+            # pytest's root-module collection error (<testcase classname="" name="test_root_calc">)
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({
+                    "min_free_ram_gb": 0.01,
+                    "test_globs": ["tests/**/test_*.py", "test_*.py"],
+                }),
+                encoding="utf-8",
+            )
+
+            # Sibling classes sharing identical test method names (test_compute / test_skip_method)
+            (repo / "tests" / "test_sibling.py").write_text(
+                "import unittest\n"
+                "from demo.calc import compute_total\n\n"
+                "class TestAlpha(unittest.TestCase):\n"
+                "    def test_compute(self) -> None:\n"
+                "        self.assertEqual(1, 2)\n\n"
+                "    @unittest.skip('baseline skip on alpha')\n"
+                "    def test_skip_method(self) -> None:\n"
+                "        self.assertTrue(False)\n\n"
+                "class TestBeta(unittest.TestCase):\n"
+                "    def test_compute(self) -> None:\n"
+                "        self.assertEqual(compute_total(5), 6)\n\n"
+                "    def test_skip_method(self) -> None:\n"
+                "        self.assertEqual(compute_total(1), 2)\n",
+                encoding="utf-8",
+            )
+
+            # TestCalc with method named test_calc (matching module stem for unittest _FailedTest collision)
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\n"
+                "from demo.calc import compute_total\n\n"
+                "class TestCalc(unittest.TestCase):\n"
+                "    def test_calc(self) -> None:\n"
+                "        self.assertEqual(1, 2)\n\n"
+                "    def test_ok(self) -> None:\n"
+                "        self.assertEqual(compute_total(5), 6)\n",
+                encoding="utf-8",
+            )
+
+            # Root-level plain function test whose name equals its module stem (test_root_calc)
+            (repo / "test_root_calc.py").write_text(
+                "from demo.calc import helper_other\n\n"
+                "def test_root_calc() -> None:\n"
+                "    assert helper_other(1) == 999\n",
+                encoding="utf-8",
+            )
+
+            run_git(
+                repo,
+                "add",
+                ".agents/merge-gate.json",
+                "tests/test_sibling.py",
+                "tests/test_calc.py",
+                "test_root_calc.py",
+                check=True,
+            )
+            run_git(repo, "commit", "-m", "add sibling and stem-named tests on main", check=True)
+
+            # (a1) Sibling-class failure collision: TestAlpha.test_compute fails on HEAD,
+            # branch breaks TestBeta.test_compute -> MUST FAIL closed under both pytest and unittest.
+            run_git(repo, "checkout", "-b", "feat-sibling-fail", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "def compute_total(x: int) -> int:\n    return x + 50\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", check=True)
+            run_git(repo, "commit", "-m", "break TestBeta.test_compute", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            for force_u in (False, True):
+                rep = run_gate(
+                    cwd=repo,
+                    branch="feat-sibling-fail",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(rep.exit_code, 1, msg=f"force_unittest={force_u} report={rep}")
+                self.assertEqual(rep.status, "FAIL")
+                self.assertIsNone(rep.receipt_written)
+                self.assertTrue(
+                    any("TestBeta::test_compute" in f for f in rep.failures),
+                    msg=f"force_unittest={force_u} failures={rep.failures}",
+                )
+                self.assertFalse(
+                    any("TestBeta::test_compute" in d for d in rep.discounted_failures),
+                    msg=f"force_unittest={force_u} discounted={rep.discounted_failures}",
+                )
+                self.assertTrue(
+                    any("TestAlpha::test_compute" in d for d in rep.discounted_failures),
+                    msg=f"force_unittest={force_u} discounted={rep.discounted_failures}",
+                )
+
+            # (a2) Sibling-class skip collision: TestAlpha.test_skip_method skipped on HEAD,
+            # branch newly skips TestBeta.test_skip_method -> MUST FAIL closed with NEW SKIP.
+            run_git(repo, "checkout", "-b", "feat-sibling-skip", check=True)
+            sibling_src = (repo / "tests" / "test_sibling.py").read_text(encoding="utf-8")
+            (repo / "tests" / "test_sibling.py").write_text(
+                sibling_src.replace(
+                    "    def test_skip_method(self) -> None:\n        self.assertEqual(compute_total(1), 2)",
+                    "    @unittest.skip('newly skipped on beta')\n"
+                    "    def test_skip_method(self) -> None:\n        self.assertEqual(compute_total(1), 2)",
+                ),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_sibling.py", check=True)
+            run_git(repo, "commit", "-m", "skip TestBeta.test_skip_method", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            for force_u in (False, True):
+                rep_skip = run_gate(
+                    cwd=repo,
+                    branch="feat-sibling-skip",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(rep_skip.exit_code, 1, msg=f"force_unittest={force_u} report={rep_skip}")
+                self.assertEqual(rep_skip.status, "FAIL")
+                self.assertIsNone(rep_skip.receipt_written)
+                self.assertTrue(
+                    any("NEW SKIP:" in s and "TestBeta::test_skip_method" in s for s in rep_skip.new_skips),
+                    msg=f"force_unittest={force_u} new_skips={rep_skip.new_skips}",
+                )
+
+            # (b1) Import crash in tests/test_calc.py when TestCalc.test_calc failed on HEAD -> MUST FAIL.
+            run_git(repo, "checkout", "-b", "feat-import-crash", check=True)
+            (repo / "tests" / "test_calc.py").write_text(
+                "import nonexistent_module_crash_xyz\n"
+                + (repo / "tests" / "test_calc.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_calc.py", check=True)
+            run_git(repo, "commit", "-m", "introduce import crash in test_calc.py", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            for force_u in (False, True):
+                rep_crash = run_gate(
+                    cwd=repo,
+                    branch="feat-import-crash",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(rep_crash.exit_code, 1, msg=f"force_unittest={force_u} report={rep_crash}")
+                self.assertEqual(rep_crash.status, "FAIL")
+                self.assertIsNone(rep_crash.receipt_written)
+                self.assertEqual(rep_crash.discounted_failures, ())
+
+            # (b2) Root-level collection crash on test_root_calc.py when def test_root_calc() failed on HEAD.
+            run_git(repo, "checkout", "-b", "feat-root-import-crash", check=True)
+            (repo / "test_root_calc.py").write_text(
+                "import nonexistent_root_crash_xyz\n"
+                + (repo / "test_root_calc.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "test_root_calc.py", check=True)
+            run_git(repo, "commit", "-m", "introduce import crash in test_root_calc.py", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            for force_u in (False, True):
+                rep_root = run_gate(
+                    cwd=repo,
+                    branch="feat-root-import-crash",
+                    force_unittest=force_u,
+                    discount_base_failures=True,
+                )
+                self.assertEqual(rep_root.exit_code, 1, msg=f"force_unittest={force_u} report={rep_root}")
+                self.assertEqual(rep_root.status, "FAIL")
+                self.assertIsNone(rep_root.receipt_written)
+                self.assertEqual(rep_root.discounted_failures, ())
+                if not force_u and has_pytest(sys.executable):
+                    self.assertTrue(
+                        any("test_root_calc.py::<collection>" in f for f in rep_root.failures),
+                        msg=f"Expected <collection> error node ID, got {rep_root.failures}",
+                    )
+                else:
+                    self.assertTrue(
+                        any("_FailedTest::test_root_calc" in f for f in rep_root.failures),
+                        msg=f"Expected _FailedTest error node ID, got {rep_root.failures}",
+                    )
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
 
 
 if __name__ == "__main__":

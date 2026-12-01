@@ -136,6 +136,7 @@ class GateRunReport:
     results: tuple[TestFileResult, ...] = ()
     failures: tuple[str, ...] = ()
     exempted_failures: tuple[str, ...] = ()
+    discounted_failures: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
     new_skips: tuple[str, ...] = ()
     missing_always_run: tuple[str, ...] = ()
@@ -169,6 +170,7 @@ class GateRunReport:
             ],
             "failures": list(self.failures),
             "exempted_failures": list(self.exempted_failures),
+            "discounted_failures": list(self.discounted_failures),
             "notices": list(self.notices),
             "new_skips": list(self.new_skips),
             "missing_always_run": list(self.missing_always_run),
@@ -436,20 +438,23 @@ def _parse_junit_xml(
     except ET.ParseError:
         return passed, failed, errors, skipped
 
+    norm_file = normalize_posix_rel(rel_test_file)
     for tc in tree.getroot().iter("testcase"):
         tc_name = tc.attrib.get("name", "").strip()
         classname = tc.attrib.get("classname", "").strip()
         if not tc_name:
             continue
-        node_id = _junit_testcase_node_id(rel_test_file, classname, tc_name)
         if tc.find("skipped") is not None:
-            skipped.append(node_id)
+            skipped.append(_junit_testcase_node_id(norm_file, classname, tc_name))
         elif tc.find("failure") is not None:
-            failed.append(node_id)
+            failed.append(_junit_testcase_node_id(norm_file, classname, tc_name))
         elif tc.find("error") is not None:
-            errors.append(node_id)
+            if not classname:
+                errors.append(f"{norm_file}::<collection>")
+            else:
+                errors.append(_junit_testcase_node_id(norm_file, classname, tc_name))
         else:
-            passed.append(node_id)
+            passed.append(_junit_testcase_node_id(norm_file, classname, tc_name))
     return passed, failed, errors, skipped
 
 
@@ -745,14 +750,6 @@ def run_single_test_file(
     )
 
 
-def _node_id_aliases(node_id: str) -> set[str]:
-    aliases = {node_id}
-    parts = node_id.split("::")
-    if len(parts) >= 3:
-        aliases.add(f"{parts[0]}::{parts[-1]}")
-    return aliases
-
-
 def _match_ruled_failing(
     node_id: str,
     ruled: Mapping[str, RuledFailingEntry],
@@ -826,6 +823,79 @@ def evaluate_ruled_failing(
     return unexempted, exempted, notices
 
 
+def baseline_compare(
+    repo_root: Path,
+    results: Sequence[TestFileResult],
+    unexempted_failures: Sequence[str],
+    cfg: MergeGateConfig,
+    *,
+    baseline_ref: str,
+    python_exe: str,
+    use_pytest: bool,
+    base_wt_path: Path | None = None,
+    base_cache: dict[str, TestFileResult] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Compare unexempted test failures against ``baseline_ref`` and discount pre-existing ones.
+
+    Returns ``(remaining_failures, discounted_failures)``. Only ``FAILED: <node_id>``
+    entries whose node ID also fails or errors on ``baseline_ref`` are discounted;
+    timeouts, new skips, expired ``ruled_failing`` entries, missing ``always_run``
+    paths, and newly added test files always fail closed.
+    """
+    if not any(item.startswith("FAILED: ") for item in unexempted_failures):
+        return list(unexempted_failures), []
+
+    node_to_file: dict[str, str] = {}
+    for res in results:
+        norm_tf = normalize_posix_rel(res.test_file)
+        for node in (*res.failed, *res.errors):
+            node_to_file[node] = norm_tf
+
+    cache: dict[str, TestFileResult] = base_cache if base_cache is not None else {}
+    ref_label = baseline_ref[:12]
+
+    def _evaluate(wt_path: Path) -> tuple[list[str], list[str]]:
+        remaining: list[str] = []
+        discounted: list[str] = []
+        for item in unexempted_failures:
+            if not item.startswith("FAILED: "):
+                remaining.append(item)
+                continue
+            node_id = item[len("FAILED: ") :]
+            test_file = node_to_file.get(node_id) or normalize_posix_rel(node_id.split("::", 1)[0])
+            if not (wt_path / test_file).is_file():
+                remaining.append(item)
+                continue
+            base_res = cache.get(test_file)
+            if base_res is None:
+                base_res = run_single_test_file(
+                    wt_path,
+                    test_file,
+                    cfg,
+                    python_exe=python_exe,
+                    use_pytest=use_pytest,
+                )
+                cache[test_file] = base_res
+            base_bad = set(base_res.failed) | set(base_res.errors)
+            base_passed = set(base_res.passed)
+            if node_id in base_bad and node_id not in base_passed:
+                discounted.append(f"DISCOUNTED BASE FAILURE: {node_id} (pre-existing on {ref_label})")
+            else:
+                remaining.append(item)
+        return remaining, discounted
+
+    if base_wt_path is not None:
+        return _evaluate(base_wt_path)
+
+    with ephemeral_worktree(
+        repo_root,
+        ref=baseline_ref,
+        merge_branch=None,
+        ignore_symlink_excludes=cfg.ignore_symlink_excludes,
+    ) as base_wt:
+        return _evaluate(base_wt.path)
+
+
 def detect_new_skips(
     repo_root: Path,
     results: Sequence[TestFileResult],
@@ -834,40 +904,51 @@ def detect_new_skips(
     baseline_ref: str,
     python_exe: str,
     use_pytest: bool,
+    base_wt_path: Path | None = None,
+    base_cache: dict[str, TestFileResult] | None = None,
 ) -> list[str]:
     """Compare skipped nodes against ``baseline_ref`` in a lazy detached worktree."""
     files_with_skips = [r for r in results if r.skipped]
     if not files_with_skips:
         return []
 
-    new_skips: list[str] = []
+    cache: dict[str, TestFileResult] = base_cache if base_cache is not None else {}
+
+    def _evaluate(wt_path: Path) -> list[str]:
+        new_skips: list[str] = []
+        for res in files_with_skips:
+            norm_tf = normalize_posix_rel(res.test_file)
+            base_file = wt_path / norm_tf
+            if not base_file.is_file():
+                for node in res.skipped:
+                    new_skips.append(f"NEW SKIP: {node}")
+                continue
+            base_res = cache.get(norm_tf)
+            if base_res is None:
+                base_res = run_single_test_file(
+                    wt_path,
+                    norm_tf,
+                    cfg,
+                    python_exe=python_exe,
+                    use_pytest=use_pytest,
+                )
+                cache[norm_tf] = base_res
+            base_skipped = set(base_res.skipped)
+            for node in res.skipped:
+                if node not in base_skipped:
+                    new_skips.append(f"NEW SKIP: {node}")
+        return new_skips
+
+    if base_wt_path is not None:
+        return _evaluate(base_wt_path)
+
     with ephemeral_worktree(
         repo_root,
         ref=baseline_ref,
         merge_branch=None,
         ignore_symlink_excludes=cfg.ignore_symlink_excludes,
     ) as base_wt:
-        for res in files_with_skips:
-            base_file = base_wt.path / res.test_file
-            if not base_file.is_file():
-                for node in res.skipped:
-                    new_skips.append(f"NEW SKIP: {node}")
-                continue
-            base_res = run_single_test_file(
-                base_wt.path,
-                res.test_file,
-                cfg,
-                python_exe=python_exe,
-                use_pytest=use_pytest,
-            )
-            base_skipped_aliases: set[str] = set()
-            for b_node in base_res.skipped:
-                base_skipped_aliases.update(_node_id_aliases(b_node))
-            for node in res.skipped:
-                if not (_node_id_aliases(node) & base_skipped_aliases):
-                    new_skips.append(f"NEW SKIP: {node}")
-
-    return new_skips
+        return _evaluate(base_wt.path)
 
 
 def execute_test_plan(
@@ -880,10 +961,10 @@ def execute_test_plan(
     baseline_ref: str = "HEAD",
     today_utc: date | None = None,
     force_unittest: bool = False,
-) -> tuple[list[TestFileResult], list[str], list[str], list[str], list[str]]:
-    """Run all selected tests in isolated subprocesses and evaluate skips and ``ruled_failing``.
+) -> tuple[list[TestFileResult], list[str], list[str], list[str], list[str], list[str]]:
+    """Run all selected tests in isolated subprocesses and evaluate skips, discounting, and ``ruled_failing``.
 
-    Returns ``(results, failures, exempted, notices, new_skips)``.
+    Returns ``(results, failures, exempted, discounted, notices, new_skips)``.
     """
     python_exe = discover_python_executable(repo_root)
     use_pytest = False if force_unittest else has_pytest(python_exe)
@@ -924,22 +1005,48 @@ def execute_test_plan(
         today_utc=today_utc,
     )
 
+    discounted: list[str] = []
     new_skips: list[str] = []
-    if cfg.fail_on_new_skips:
-        new_skips = detect_new_skips(
+    need_discount = cfg.discount_base_failures and any(f.startswith("FAILED: ") for f in failures)
+    need_skips = cfg.fail_on_new_skips and any(r.skipped for r in ordered_results)
+
+    if need_discount or need_skips:
+        base_cache: dict[str, TestFileResult] = {}
+        with ephemeral_worktree(
             repo_root,
-            ordered_results,
-            cfg,
-            baseline_ref=baseline_ref,
-            python_exe=python_exe,
-            use_pytest=use_pytest,
-        )
-        failures.extend(new_skips)
+            ref=baseline_ref,
+            merge_branch=None,
+            ignore_symlink_excludes=cfg.ignore_symlink_excludes,
+        ) as base_wt:
+            if need_discount:
+                failures, discounted = baseline_compare(
+                    repo_root,
+                    ordered_results,
+                    failures,
+                    cfg,
+                    baseline_ref=baseline_ref,
+                    python_exe=python_exe,
+                    use_pytest=use_pytest,
+                    base_wt_path=base_wt.path,
+                    base_cache=base_cache,
+                )
+            if need_skips:
+                new_skips = detect_new_skips(
+                    repo_root,
+                    ordered_results,
+                    cfg,
+                    baseline_ref=baseline_ref,
+                    python_exe=python_exe,
+                    use_pytest=use_pytest,
+                    base_wt_path=base_wt.path,
+                    base_cache=base_cache,
+                )
+                failures.extend(new_skips)
 
     for missing in plan.missing_always_run:
         failures.append(f"MISSING ALWAYS_RUN: {missing}")
 
-    return ordered_results, failures, exempted, notices, new_skips
+    return ordered_results, failures, exempted, discounted, notices, new_skips
 
 
 def write_merge_receipt(

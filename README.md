@@ -24,9 +24,9 @@ Merging feature or agent-authored worktree branches into `main` typically fails 
 `ast-merge-gate` solves both cleanly in pure Python stdlib:
 
 - **Comment- & Docstring-Invariant AST Diffing:** Formatting, comment, and docstring-only edits select `0` tests. Function, method, class-header/constructor, and module-constant edits emit exact canonical symbols; syntax errors fail closed (`*`).
-- **O(1) Single-Pass Reverse Index + 1-Hop Helper Graph:** Indexes 300+ test files and `tests/` helper/fixture modules in milliseconds (`p50 < 25 ms`), enforcing strict word boundaries (`>= 4` chars) and `.name(` method-call boundaries (`< 4` chars) to prevent false fan-out.
+- **Comment- & Docstring-Free AST Reverse Index + 1-Hop Helper Graph:** Indexes 300+ test files and `tests/` helper/fixture modules via executable-code AST scanning (`CodeReferences` / `extract_code_references`) in milliseconds (`p50 < 25 ms`), ignoring comments, docstrings, and prose string literals while still capturing dynamic `monkeypatch.setattr`, `mock.patch`, `patch.object`, and `usefixtures` string targets (with a lexical scrubber fallback on `SyntaxError` test files) and enforcing strict `>= 4`-char identifier and `< 4`-char `.name(` call boundaries.
 - **Ephemeral Detached Worktree Trial Merge:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, symlinks git-ignored data caches and `.venv` (while excluding `.git`, `.agents/state`, and caches), runs tests with `worktree/src` shadowing editable installs, and unlinks every symlink before removing and pruning the worktree.
-- **Isolated Per-File Execution with Peak RSS & Skip Regression Guard:** Runs each selected test file in its own subprocess (`pytest` when installed, or zero-dependency `unittest` + plain-function runner), tracks peak RSS, enforces expiring `ruled_failing` exemptions, and lazily checks `HEAD` to fail closed on any newly introduced test skip (`NEW SKIP`).
+- **Isolated Per-File Execution with Peak RSS, Skip Guard, & Optional Base Failure Discounting:** Runs each selected test file in its own subprocess (`pytest` when installed, or zero-dependency `unittest` + plain-function runner), tracks peak RSS, enforces expiring `ruled_failing` exemptions, lazily checks `HEAD` to fail closed on any newly introduced test skip (`NEW SKIP`), and optionally discounts pre-existing `HEAD` failures via `discount_base_failures` / `--discount-base-failures` (off by default, sharing a single cached `HEAD` worktree with skip verification).
 - **Atomic PASS Receipt & Optional `PreToolUse` Hook:** Writes an atomic `merge_gate_receipt.json` tied to `(head_sha, branch_sha, diff_sha256)`. Enable `"enforce_hook_before_merge": true` to have Google Antigravity or Claude Code block `git merge <branch>` until a matching `PASS` receipt exists.
 
 ---
@@ -60,6 +60,9 @@ ast-merge-gate --since HEAD~1
 
 # 5. Inspect or test an already-staged in-place merge without creating a worktree
 ast-merge-gate feature/parser-fix --in-place
+
+# 6. Opt in to discounting pre-existing HEAD failures while still failing closed on new regressions
+ast-merge-gate feature/parser-fix --discount-base-failures
 ```
 
 ### Exit Codes
@@ -87,6 +90,7 @@ Configure `ast-merge-gate` in `pyproject.toml` under `[tool.ast-merge-gate]`, in
   "max_parallel_files": 1,
   "per_file_timeout_seconds": 300,
   "fail_on_new_skips": true,
+  "discount_base_failures": false,
   "ignore_symlink_excludes": [
     ".git",
     ".venv",
@@ -125,6 +129,7 @@ test_globs = ["tests/**/test_*.py", "tests/**/*_test.py"]
 always_run = ["tests/test_smoke.py"]
 min_free_ram_gb = 2.0
 fail_on_new_skips = true
+discount_base_failures = false
 enforce_hook_before_merge = false
 
 [tool.ast-merge-gate.test_env]
