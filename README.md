@@ -1,15 +1,17 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="ast-merge-gate logo" width="220" />
+<p align="left">
+  <a href="#readme"><img alt="ast-merge-gate" src="assets/logo.svg" height="72"></a>
 </p>
 
-<h1 align="center">ast-merge-gate</h1>
+# AST Merge Gate
 
-<p align="center">
-  <strong>Zero-dependency AST-scoped test selector, ephemeral git worktree trial-merge runner, and PreToolUse receipt guard for Python repositories.</strong>
-</p>
+**Zero-dependency AST-scoped test selector, ephemeral detached `git worktree` trial-merge runner, and `PreToolUse` receipt guard for Google Antigravity and Claude Code (`0` LLM tokens, pure Python 3.9+ stdlib).**
 
-<p align="center">
-  Pure Python 3.9+ standard library &middot; 0 runtime dependencies &middot; Cross-platform (macOS, Linux, Windows) &middot; Google Antigravity &amp; Claude Code plugin
+<p align="left">
+  <a href="https://github.com/lusignan/ast-merge-gate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/ast-merge-gate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
 ---
@@ -177,6 +179,20 @@ pytest -q
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [rules/AGENTS.md](rules/AGENTS.md) for agent policy guidance, and [skills/safe-worktree-merge/SKILL.md](skills/safe-worktree-merge/SKILL.md) for the step-by-step merge workflow skill.
+
+---
+
+## Related Control-Plane Packages
+
+| Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
+|---|---|---|
+| [`model-router`](https://github.com/lusignan/model-router) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS process-group watchdog, SHA-256 preflight gate, Dual-ETA clock & shell-hang firewall |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `Stop` / CI | Session numeric-provenance verification, query-first absence guards & 12-check Git-preregistered experiment auditing |
+| **[`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate)** | `PreToolUse` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index & detached `git worktree` trial-merge receipts |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches & SHA-256 frozen-shard immutability checks |
+
+---
 
 ## License
 

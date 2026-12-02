@@ -33,6 +33,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
     "Topic :: Software Development :: Version Control :: Git",
+    "Typing :: Typed",
 ]
 dependencies = []
 
@@ -49,6 +50,9 @@ ast-merge-gate = "ast_merge_gate.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ast_merge_gate = ["py.typed"]
 
 [tool.mypy]
 python_version = "3.10"

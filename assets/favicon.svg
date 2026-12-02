@@ -1,12 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none" role="img" aria-label="ast-merge-gate">
-  <rect width="32" height="32" rx="6" fill="#2C333A"/>
-  <rect x="1" y="1" width="30" height="30" rx="5" stroke="#3B444E" stroke-width="1"/>
+  <rect width="32" height="32" rx="6" fill="#F6F7F2"/>
+  <rect x="1" y="1" width="30" height="30" rx="5" stroke="#9FBBCD" stroke-width="1.5"/>
   <g id="ast-gate-mark">
-    <path d="M8 6H12V13L16 17L20 13V6H24V14.5L18 20.5V26H14V20.5L8 14.5Z" fill="#9FD0F5"/>
-    <path d="M20 6H24V14.5L18 20.5H16V17L20 13Z" fill="#8AA29E"/>
-    <rect x="5" y="14.5" width="22" height="3" rx="1.5" fill="#F49B8E"/>
-    <circle cx="10" cy="8.5" r="2" fill="#F0F4F8"/>
-    <circle cx="22" cy="8.5" r="2" fill="#F0F4F8"/>
-    <circle cx="16" cy="24" r="2" fill="#F0F4F8"/>
+    <path d="M8 6H12V13L16 17L20 13V6H24V14.5L18 20.5V26H14V20.5L8 14.5Z" fill="#1E292D"/>
+    <path d="M20 6H24V14.5L18 20.5H16V17L20 13Z" fill="#9FBBCD"/>
+    <rect x="5" y="14.5" width="22" height="3" rx="1.5" fill="#9FBBCD"/>
+    <rect x="12.5" y="13" width="7" height="6" rx="1.5" fill="#1E292D"/>
+    <rect x="14.5" y="14.75" width="3" height="2.5" rx="0.75" fill="#F6F7F2"/>
+    <circle cx="10" cy="8.5" r="1.8" fill="#F6F7F2"/>
+    <circle cx="22" cy="8.5" r="1.8" fill="#1E292D"/>
+    <circle cx="16" cy="24" r="1.8" fill="#9FBBCD"/>
   </g>
 </svg>

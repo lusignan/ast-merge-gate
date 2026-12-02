@@ -68,6 +68,7 @@ _EXPECTED_FILES: frozenset[str] = frozenset({
     "src/ast_merge_gate/ast_diff.py",
     "src/ast_merge_gate/cli.py",
     "src/ast_merge_gate/config.py",
+    "src/ast_merge_gate/py.typed",
     "src/ast_merge_gate/runner.py",
     "src/ast_merge_gate/selector.py",
     "src/ast_merge_gate/worktree.py",
@@ -124,7 +125,7 @@ class TestRepoHygiene(unittest.TestCase):
         extra = sorted(actual - _EXPECTED_FILES)
         self.assertEqual(missing, [], f"Missing expected files: {missing}")
         self.assertEqual(extra, [], f"Unexpected extra files: {extra}")
-        self.assertEqual(len(actual), 30)
+        self.assertEqual(len(actual), 31)
 
     def test_zero_forbidden_domain_tokens_paths_and_emdashes(self) -> None:
         domain_tokens = tuple(_hex_decode(h) for h in _FORBIDDEN_DOMAIN_HEX)
@@ -160,6 +161,8 @@ class TestRepoHygiene(unittest.TestCase):
                 self.assertNotIn(tag, low, f"{rel} contains forbidden SVG typography tag")
             self.assertNotIn("gradient", low, f"{rel} contains forbidden gradient")
             self.assertNotIn("opacity", low, f"{rel} contains forbidden opacity attribute")
+            for color in ("#F6F7F2", "#1E292D", "#9FBBCD"):
+                self.assertIn(color, raw, f"{rel} missing Bauhaus palette color {color}")
             root = ET.fromstring(raw)
             self.assertEqual(root.attrib.get("width"), width)
             self.assertEqual(root.attrib.get("height"), height)
