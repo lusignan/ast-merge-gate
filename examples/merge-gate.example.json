@@ -8,6 +8,8 @@
   "max_parallel_files": 1,
   "per_file_timeout_seconds": 300,
   "fail_on_new_skips": true,
+  "fail_on_test_exploits": true,
+  "max_loc_delta": null,
   "discount_base_failures": false,
   "ignore_symlink_excludes": [
     ".git",

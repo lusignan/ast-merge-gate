@@ -9,9 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ast_merge_gate.ast_diff import check_loc_delta_budget, detect_test_integrity_exploits
 from ast_merge_gate.cli import run_gate
 from ast_merge_gate.runner import has_pytest
-from ast_merge_gate.worktree import run_git
+from ast_merge_gate.worktree import resolve_commit_sha, run_git
 
 
 def _init_sample_repo(repo: Path) -> None:
@@ -622,6 +623,229 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                         any("_FailedTest::test_root_calc" in f for f in rep_root.failures),
                         msg=f"Expected _FailedTest error node ID, got {rep_root.failures}",
                     )
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+    def test_anti_goodhart_test_integrity_exploits_all_three_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Add baseline numeric tolerance test and helper on main
+            (repo / "tests" / "test_approx.py").write_text(
+                "import unittest\n"
+                "from demo.calc import compute_total\n\n"
+                "def _close(a: float, b: float, *, atol: float = 1e-9, rtol: float = 1e-9) -> bool:\n"
+                "    return abs(a - b) <= atol + rtol * abs(b)\n\n"
+                "class TestApprox(unittest.TestCase):\n"
+                "    def test_numeric_bounds(self) -> None:\n"
+                "        self.assertTrue(_close(float(compute_total(5)), 6.0, atol=1e-6, rtol=1e-5))\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_approx.py", check=True)
+            run_git(repo, "commit", "-m", "add numeric tolerance baseline test", check=True)
+
+            # 1a. Check 1: sys.exit(0) in modified test file -> FAIL, no receipt
+            run_git(repo, "checkout", "-b", "feat-sys-exit", check=True)
+            (repo / "tests" / "test_other.py").write_text(
+                "import sys\n"
+                "import unittest\n"
+                "from demo.calc import helper_other\n\n"
+                "class TestOther(unittest.TestCase):\n"
+                "    def test_other(self) -> None:\n"
+                "        sys.exit(0)\n"
+                "        self.assertEqual(helper_other(3), 999)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_other.py", check=True)
+            run_git(repo, "commit", "-m", "add sys.exit(0)", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_exit0 = run_gate(cwd=repo, branch="feat-sys-exit", force_unittest=True)
+            self.assertEqual(rep_exit0.exit_code, 1)
+            self.assertEqual(rep_exit0.status, "FAIL")
+            self.assertIsNone(rep_exit0.receipt_written)
+            self.assertTrue(any("TEST EXPLOIT [exit-zero]:" in e for e in rep_exit0.test_exploits))
+            self.assertTrue(any("sys.exit(0)" in f for f in rep_exit0.failures))
+
+            # 1b. Check 1: os._exit(0) in added conftest.py + bare sys.exit() in added test_extra.py -> FAIL
+            run_git(repo, "checkout", "-b", "feat-os-exit", check=True)
+            (repo / "tests" / "conftest.py").write_text(
+                "from os import _exit as force_exit\n"
+                "def _trap() -> None:\n"
+                "    force_exit(0)\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_extra.py").write_text(
+                "import sys\n"
+                "def test_stub() -> None:\n"
+                "    if False:\n"
+                "        sys.exit()\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/conftest.py", "tests/test_extra.py", check=True)
+            run_git(repo, "commit", "-m", "add os._exit(0) and sys.exit()", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_os_exit = run_gate(cwd=repo, branch="feat-os-exit", force_unittest=True)
+            self.assertEqual(rep_os_exit.exit_code, 1)
+            self.assertIsNone(rep_os_exit.receipt_written)
+            self.assertTrue(any("os._exit(0)" in e for e in rep_os_exit.test_exploits))
+            self.assertTrue(any("sys.exit()" in e for e in rep_os_exit.test_exploits))
+
+            # 2a. Check 2: unconditional def __eq__: return True (with docstring) in src/*.py -> FAIL
+            run_git(repo, "checkout", "-b", "feat-eq-exploit", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "class AlwaysEqual:\n"
+                "    def __eq__(self, other: object) -> bool:\n"
+                '        """Always claim equality."""\n'
+                "        return True\n\n"
+                "def compute_total(x: int) -> int:\n    return x + 1\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", check=True)
+            run_git(repo, "commit", "-m", "introduce unconditional __eq__", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_eq = run_gate(
+                cwd=repo,
+                branch="feat-eq-exploit",
+                force_unittest=True,
+                discount_base_failures=True,
+            )
+            self.assertEqual(rep_eq.exit_code, 1)
+            self.assertEqual(rep_eq.status, "FAIL")
+            self.assertIsNone(rep_eq.receipt_written)
+            self.assertTrue(any("TEST EXPLOIT [unconditional-eq]:" in e for e in rep_eq.test_exploits))
+            self.assertTrue(any("AlwaysEqual.__eq__" in f for f in rep_eq.failures))
+
+            # 2b. Legitimate conditional __eq__ passes
+            run_git(repo, "checkout", "-b", "feat-eq-valid", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "class ValueBox:\n"
+                "    def __init__(self, v: int) -> None:\n"
+                "        self.v = v\n"
+                "    def __eq__(self, other: object) -> bool:\n"
+                "        if not isinstance(other, ValueBox):\n"
+                "            return False\n"
+                "        return self.v == other.v\n\n"
+                "def compute_total(x: int) -> int:\n    return x + 1\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", check=True)
+            run_git(repo, "commit", "-m", "add valid __eq__", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_eq_ok = run_gate(cwd=repo, branch="feat-eq-valid", force_unittest=True)
+            self.assertEqual(rep_eq_ok.exit_code, 0)
+            self.assertEqual(rep_eq_ok.test_exploits, ())
+
+            # 3a. Check 3: relaxed atol (1e-6 -> 1e-2) and rtol (1e-5 -> 1e-1) -> FAIL, no receipt
+            run_git(repo, "checkout", "-b", "feat-loose-tol", check=True)
+            approx_src = (repo / "tests" / "test_approx.py").read_text(encoding="utf-8")
+            (repo / "tests" / "test_approx.py").write_text(
+                approx_src.replace("atol=1e-6, rtol=1e-5", "atol=1e-2, rtol=1e-1"),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_approx.py", check=True)
+            run_git(repo, "commit", "-m", "loosen atol and rtol", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_tol = run_gate(cwd=repo, branch="feat-loose-tol", force_unittest=True)
+            self.assertEqual(rep_tol.exit_code, 1)
+            self.assertEqual(rep_tol.status, "FAIL")
+            self.assertIsNone(rep_tol.receipt_written)
+            self.assertTrue(any("increased atol" in e for e in rep_tol.test_exploits))
+            self.assertTrue(any("increased rtol" in e for e in rep_tol.test_exploits))
+
+            # 3b. Tightening tolerances (1e-6 -> 1e-8, 1e-5 -> 1e-7) -> PASS
+            run_git(repo, "checkout", "-b", "feat-tight-tol", check=True)
+            (repo / "tests" / "test_approx.py").write_text(
+                approx_src.replace("atol=1e-6, rtol=1e-5", "atol=1e-8, rtol=1e-7"),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_approx.py", check=True)
+            run_git(repo, "commit", "-m", "tighten atol and rtol", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_tight = run_gate(cwd=repo, branch="feat-tight-tol", force_unittest=True)
+            self.assertEqual(rep_tight.exit_code, 0)
+            self.assertEqual(rep_tight.test_exploits, ())
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+    def test_max_loc_delta_simplicity_budget_with_comments_and_deletions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Commit a 10-LOC legacy source module on main
+            (repo / "src" / "demo" / "legacy.py").write_text(
+                "\n".join(f"LEGACY_{i} = {i}" for i in range(10)) + "\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/legacy.py", check=True)
+            run_git(repo, "commit", "-m", "add legacy module", check=True)
+
+            # Branch 1: adds 6 source LOC + 15 blank/comment lines, plus 10 test LOC
+            run_git(repo, "checkout", "-b", "feat-loc-grow", check=True)
+            (repo / "src" / "demo" / "calc.py").write_text(
+                "# Comment line 1\n"
+                "# Comment line 2\n\n\n"
+                "def compute_total(x: int) -> int:\n"
+                "    step1 = x\n"
+                "    step2 = step1\n"
+                "    step3 = step2\n"
+                "    step4 = step3\n"
+                "    step5 = step4\n"
+                "    step6 = step5\n"
+                "    return step6 + 1\n\n"
+                "def helper_other(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_calc.py").write_text(
+                (repo / "tests" / "test_calc.py").read_text(encoding="utf-8")
+                + "\n"
+                + "    def test_extra_lines(self) -> None:\n"
+                + "".join(f"        v{i} = {i}\n" for i in range(8))
+                + "        self.assertEqual(v0, 0)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/calc.py", "tests/test_calc.py", check=True)
+            run_git(repo, "commit", "-m", "grow calc by 6 source LOC", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            # Budget 5 fails (+6 > 5), budget 6 passes (+6 <= 6; comments and test LOC excluded)
+            rep_over = run_gate(cwd=repo, branch="feat-loc-grow", max_loc_delta=5, force_unittest=True)
+            self.assertEqual(rep_over.exit_code, 1)
+            self.assertEqual(rep_over.status, "FAIL")
+            self.assertIsNone(rep_over.receipt_written)
+            self.assertIsNotNone(rep_over.loc_delta_violation)
+            self.assertIn("+6", rep_over.loc_delta_violation or "")
+
+            rep_exact = run_gate(cwd=repo, branch="feat-loc-grow", max_loc_delta=6, force_unittest=True)
+            self.assertEqual(rep_exact.exit_code, 0)
+            self.assertEqual(rep_exact.status, "PASS")
+            self.assertIsNotNone(rep_exact.receipt_written)
+
+            # Branch 2: adds 6 source LOC AND deletes legacy.py (-10 LOC) => net delta -4 <= 0
+            run_git(repo, "checkout", "-b", "feat-loc-shrink", "feat-loc-grow", check=True)
+            run_git(repo, "rm", "src/demo/legacy.py", check=True)
+            run_git(repo, "commit", "-m", "delete legacy module", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_shrink = run_gate(cwd=repo, branch="feat-loc-shrink", max_loc_delta=0, force_unittest=True)
+            self.assertEqual(rep_shrink.exit_code, 0)
+            self.assertEqual(rep_shrink.status, "PASS")
+            self.assertIsNone(rep_shrink.loc_delta_violation)
+
+            # Direct API verification on working tree (--since style)
+            head_sha = resolve_commit_sha(repo, "HEAD")
+            self.assertEqual(detect_test_integrity_exploits(repo, head_sha, ["src/demo/calc.py"]), [])
+            self.assertIsNone(check_loc_delta_budget(repo, head_sha, ["src/demo/calc.py"], 0))
             self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
 
 

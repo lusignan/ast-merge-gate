@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import MergeGateConfig, matches_any_glob, normalize_posix_rel
+from .config import (
+    MergeGateConfig,
+    is_contained_relative_posix,
+    matches_any_glob,
+    normalize_posix_rel,
+    resolve_contained_path,
+)
 
 
 class WorktreeError(RuntimeError):
@@ -76,7 +82,9 @@ def resolve_commit_sha(repo_root: Path, ref: str) -> str:
 
 
 def read_git_blob(repo_root: Path, ref: str, rel_posix: str) -> str | None:
-    """Read a UTF-8 file blob at ``ref:rel_posix``, returning ``None`` if absent."""
+    """Read a UTF-8 file blob at ``ref:rel_posix``, returning ``None`` if absent or escaping."""
+    if not is_contained_relative_posix(rel_posix):
+        return None
     norm = normalize_posix_rel(rel_posix)
     proc = run_git(repo_root, "show", f"{ref}:{norm}")
     if proc.returncode != 0:
@@ -93,11 +101,11 @@ def list_changed_files(
 ) -> list[str]:
     """List changed files relative to ``base_ref`` using ``git diff --no-renames``."""
     proc = run_git(work_dir, "diff", "--no-renames", "--name-only", base_ref, check=True)
-    changed: set[str] = {
-        normalize_posix_rel(line.strip())
-        for line in proc.stdout.splitlines()
-        if line.strip()
-    }
+    changed: set[str] = set()
+    for line in proc.stdout.splitlines():
+        rel = normalize_posix_rel(line)
+        if rel:
+            changed.add(rel)
     if include_untracked:
         untracked_py = run_git(
             work_dir,
@@ -109,13 +117,14 @@ def list_changed_files(
         )
         if untracked_py.returncode == 0:
             for line in untracked_py.stdout.splitlines():
-                if line.strip():
-                    changed.add(normalize_posix_rel(line.strip()))
+                rel = normalize_posix_rel(line)
+                if rel:
+                    changed.add(rel)
         if cfg is not None and cfg.full_suite_trigger_globs:
             untracked_all = run_git(work_dir, "ls-files", "--others", "--exclude-standard")
             if untracked_all.returncode == 0:
                 for line in untracked_all.stdout.splitlines():
-                    rel = normalize_posix_rel(line.strip())
+                    rel = normalize_posix_rel(line)
                     if rel and matches_any_glob(rel, cfg.full_suite_trigger_globs):
                         changed.add(rel)
     return sorted(changed)
@@ -131,11 +140,15 @@ def collect_file_diffs(
     """Collect ``(old_src, new_src)`` pairs for every changed file relative to ``base_ref``."""
     changed = list_changed_files(work_dir, base_ref, include_untracked=include_untracked, cfg=cfg)
     diffs: dict[str, tuple[str | None, str | None]] = {}
+    resolved_work_dir = work_dir.resolve()
     for rel in changed:
-        old_src = read_git_blob(work_dir, base_ref, rel)
-        disk_path = work_dir / rel
+        contained = resolve_contained_path(resolved_work_dir, rel)
+        if contained is None:
+            continue
+        canon_rel, disk_path = contained
+        old_src = read_git_blob(resolved_work_dir, base_ref, canon_rel)
         new_src = disk_path.read_text(encoding="utf-8", errors="replace") if disk_path.is_file() else None
-        diffs[rel] = (old_src, new_src)
+        diffs[canon_rel] = (old_src, new_src)
     return diffs
 
 
@@ -153,11 +166,15 @@ def compute_diff_sha256(
     )
     hasher = hashlib.sha256()
     hasher.update(proc.stdout)
+    resolved_work_dir = work_dir.resolve()
     for rel in sorted(untracked_files):
-        p = work_dir / rel
+        contained = resolve_contained_path(resolved_work_dir, rel)
+        if contained is None:
+            continue
+        canon_rel, p = contained
         if p.is_file():
             hasher.update(b"\0UNTRACKED:")
-            hasher.update(rel.encode("utf-8"))
+            hasher.update(canon_rel.encode("utf-8"))
             hasher.update(b"\0")
             hasher.update(p.read_bytes())
     return hasher.hexdigest()
@@ -165,7 +182,7 @@ def compute_diff_sha256(
 
 def _is_excluded_ignored_path(rel_posix: str, excludes: Sequence[str]) -> bool:
     norm = normalize_posix_rel(rel_posix).rstrip("/")
-    if not norm or norm.startswith(".."):
+    if not is_contained_relative_posix(norm):
         return True
     parts = norm.split("/")
     for raw_excl in excludes:

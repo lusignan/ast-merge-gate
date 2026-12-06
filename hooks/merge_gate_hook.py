@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional cross-harness PreToolUse receipt guard for git merge and git push commands."""
+"""Optional cross-harness PreToolUse/BeforeTool receipt guard for git merge commands."""
 from __future__ import annotations
 
 import json
@@ -10,16 +10,11 @@ _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from ast_merge_gate.adapters import (  # noqa: E402
-    GuardDecision,
-    detect_harness,
-    evaluate_hook_payload,
-    format_hook_response,
-)
+import ast_merge_gate.adapters as adapters  # noqa: E402
 
 
 def main() -> int:
-    """Read a PreToolUse JSON payload from stdin and print the harness verdict."""
+    """Read a hook JSON payload from stdin and print the harness verdict."""
     raw = sys.stdin.read()
     if not raw.strip():
         print(json.dumps({"decision": "allow"}))
@@ -34,10 +29,10 @@ def main() -> int:
         return 0
 
     try:
-        response = evaluate_hook_payload(payload)
+        response = adapters.evaluate_hook_payload(payload)
     except Exception:
-        harness = detect_harness(payload)
-        response = format_hook_response(harness, GuardDecision(allow=True))
+        harness = adapters.detect_harness(payload)
+        response = adapters.format_hook_response(harness, adapters.GuardDecision(allow=True))
 
     print(json.dumps(response))
     return 0

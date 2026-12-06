@@ -2,19 +2,28 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from ast_merge_gate.ast_diff import changed_symbols, extract_units
+from ast_merge_gate.ast_diff import (
+    changed_symbols,
+    check_loc_delta_budget,
+    detect_test_integrity_exploits,
+    extract_units,
+)
 from ast_merge_gate.config import (
     MergeGateConfig,
     compile_glob,
+    is_contained_relative_posix,
     is_source_file,
     load_config,
     matches_any_glob,
+    normalize_posix_rel,
     parse_pyproject_toml_fallback,
+    resolve_contained_path,
 )
 from ast_merge_gate.selector import (
     CodeReferences,
@@ -22,6 +31,7 @@ from ast_merge_gate.selector import (
     extract_code_references,
     select_tests_for_changes,
 )
+from ast_merge_gate.worktree import read_git_blob, resolve_commit_sha
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -67,6 +77,8 @@ min_free_ram_gb = 3.5
 max_parallel_files = 4
 per_file_timeout_seconds = 120
 fail_on_new_skips = false
+fail_on_test_exploits = false
+max_loc_delta = 75
 discount_base_failures = true
 enforce_hook_before_merge = true
 receipt_path = '.agents/state/custom_receipt.json'
@@ -90,6 +102,8 @@ expires_on = "2026-12-31"
         self.assertEqual(sec["max_parallel_files"], 4)
         self.assertEqual(sec["per_file_timeout_seconds"], 120)
         self.assertIs(sec["fail_on_new_skips"], False)
+        self.assertIs(sec["fail_on_test_exploits"], False)
+        self.assertEqual(sec["max_loc_delta"], 75)
         self.assertIs(sec["discount_base_failures"], True)
         self.assertIs(sec["enforce_hook_before_merge"], True)
         self.assertEqual(sec["receipt_path"], ".agents/state/custom_receipt.json")
@@ -129,21 +143,27 @@ expires_on = "2026-12-31"
             self.assertAlmostEqual(cfg.min_free_ram_gb, 4.0)
             self.assertEqual(cfg.max_parallel_files, 3)
             self.assertTrue(cfg.enforce_hook_before_merge)
+            self.assertTrue(cfg.fail_on_test_exploits)
+            self.assertIsNone(cfg.max_loc_delta)
             self.assertFalse(cfg.discount_base_failures)
             self.assertFalse(cfg.source_globs_explicit)
-            # JSON overlay turns discount_base_failures on cleanly
+            # JSON overlay configures discount_base_failures, fail_on_test_exploits, and max_loc_delta cleanly
             (repo / ".agents" / "merge-gate.json").write_text(
                 json.dumps(
                     {
                         "max_parallel_files": 3,
                         "enforce_hook_before_merge": True,
                         "discount_base_failures": True,
+                        "fail_on_test_exploits": False,
+                        "max_loc_delta": 40,
                     }
                 ),
                 encoding="utf-8",
             )
             cfg_disc = load_config(repo)
             self.assertTrue(cfg_disc.discount_base_failures)
+            self.assertFalse(cfg_disc.fail_on_test_exploits)
+            self.assertEqual(cfg_disc.max_loc_delta, 40)
             # Flat-layout auto-detection when src/ is absent
             self.assertTrue(is_source_file("mypkg/core.py", cfg, repo))
             self.assertFalse(is_source_file("tests/test_core.py", cfg, repo))
@@ -269,6 +289,170 @@ tmp = 2
         # Syntax error fails closed
         self.assertEqual(changed_symbols(old, "def broken(:\n", file_path="src/pkg/constants.py"), {"*"})
         self.assertIn("constants.PI", extract_units(old, module_stem="constants"))
+
+    def test_path_normalization_and_worktree_containment(self) -> None:
+        self.assertEqual(
+            normalize_posix_rel("tests/../src/ast_merge_gate/ast_diff.py"),
+            "src/ast_merge_gate/ast_diff.py",
+        )
+        self.assertEqual(normalize_posix_rel("./tests/./../src/pkg/mod.py"), "src/pkg/mod.py")
+        self.assertEqual(normalize_posix_rel("../../outside.py"), "../../outside.py")
+        self.assertTrue(is_contained_relative_posix("tests/../src/ast_merge_gate/ast_diff.py"))
+        self.assertFalse(is_contained_relative_posix("../../outside.py"))
+        self.assertFalse(is_contained_relative_posix("tests/../../outside.py"))
+        self.assertFalse(is_contained_relative_posix("/abs/outside.py"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_py = base / "outside.py"
+            outside_py.write_text(
+                "import sys\n"
+                "class OutsideTrap:\n"
+                "    def __eq__(self, other: object) -> bool:\n"
+                "        return True\n"
+                "def test_outside() -> None:\n"
+                "    sys.exit(0)\n"
+                + "".join(f"EXTRA_{i} = {i}\n" for i in range(10)),
+                encoding="utf-8",
+            )
+
+            repo = base / "nested" / "repo"
+            (repo / "src" / "ast_merge_gate").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "tester")
+            _git(repo, "config", "user.email", "tester@example.com")
+
+            src_file = repo / "src" / "ast_merge_gate" / "ast_diff.py"
+            baseline_src = (
+                "def base_helper(x: int) -> int:\n"
+                "    val = x + 1\n"
+                "    return val\n"
+            )
+            src_file.write_text(baseline_src, encoding="utf-8")
+
+            test_file = repo / "tests" / "test_sample.py"
+            baseline_test = (
+                "def _close(a: float, b: float, *, atol: float = 1e-9) -> bool:\n"
+                "    return abs(a - b) <= atol\n"
+                "def test_precision() -> None:\n"
+                "    assert _close(1.0, 1.0, atol=1e-6)\n"
+            )
+            test_file.write_text(baseline_test, encoding="utf-8")
+
+            _git(repo, "add", "src/ast_merge_gate/ast_diff.py", "tests/test_sample.py")
+            _git(repo, "commit", "-m", "initial")
+            head_sha = resolve_commit_sha(repo, "HEAD")
+
+            # read_git_blob normalizes tests/../src/... to src/... and rejects escapes
+            self.assertEqual(
+                read_git_blob(repo, head_sha, "tests/../src/ast_merge_gate/ast_diff.py"),
+                baseline_src,
+            )
+            self.assertIsNone(read_git_blob(repo, head_sha, "../../outside.py"))
+            self.assertIsNone(read_git_blob(repo, head_sha, str(outside_py)))
+            self.assertIsNone(resolve_contained_path(repo, "../../outside.py"))
+            self.assertIsNone(resolve_contained_path(repo, str(outside_py)))
+
+            # Add +4 non-blank, non-comment LOC to src/ast_merge_gate/ast_diff.py (including source sys.exit(0))
+            src_file.write_text(
+                "import sys\n"
+                "def base_helper(x: int) -> int:\n"
+                "    val = x + 1\n"
+                "    return val\n"
+                "def cli_finish() -> None:\n"
+                "    if False:\n"
+                "        sys.exit(0)\n",
+                encoding="utf-8",
+            )
+
+            # Normalization classifies tests/../src/... as source (not test) and resolves HEAD blob (+4, not +7)
+            over = check_loc_delta_budget(
+                repo,
+                head_sha,
+                ["tests/../src/ast_merge_gate/ast_diff.py"],
+                max_loc_delta=3,
+            )
+            self.assertIsNotNone(over)
+            self.assertIn("LOC DELTA BUDGET EXCEEDED:", over or "")
+            self.assertIn("+4", over or "")
+            self.assertIsNone(
+                check_loc_delta_budget(
+                    repo,
+                    head_sha,
+                    ["tests/../src/ast_merge_gate/ast_diff.py"],
+                    max_loc_delta=4,
+                )
+            )
+            # Duplicate canonical targets are counted once
+            self.assertIsNone(
+                check_loc_delta_budget(
+                    repo,
+                    head_sha,
+                    [
+                        "tests/../src/ast_merge_gate/ast_diff.py",
+                        "src/ast_merge_gate/ast_diff.py",
+                    ],
+                    max_loc_delta=4,
+                )
+            )
+
+            # Source file referenced via tests/../src/... does NOT falsely trigger test-only exit-zero check
+            self.assertEqual(
+                detect_test_integrity_exploits(
+                    repo,
+                    head_sha,
+                    ["tests/../src/ast_merge_gate/ast_diff.py"],
+                ),
+                [],
+            )
+
+            # Unconditional __eq__ in source file referenced via tests/../src/... is caught under canonical path
+            src_file.write_text(
+                src_file.read_text(encoding="utf-8")
+                + "class BadEq:\n"
+                + "    def __eq__(self, other: object) -> bool:\n"
+                + "        return True\n",
+                encoding="utf-8",
+            )
+            eq_hits = detect_test_integrity_exploits(
+                repo,
+                head_sha,
+                ["tests/../src/ast_merge_gate/ast_diff.py"],
+            )
+            self.assertEqual(len(eq_hits), 1)
+            self.assertIn("TEST EXPLOIT [unconditional-eq]:", eq_hits[0])
+            self.assertIn("src/ast_merge_gate/ast_diff.py:", eq_hits[0])
+            self.assertNotIn("tests/../", eq_hits[0])
+
+            # Test file referenced via src/../tests/... is classified as test and resolves HEAD blob
+            test_file.write_text(
+                "import sys\n"
+                "def _close(a: float, b: float, *, atol: float = 1e-9) -> bool:\n"
+                "    return abs(a - b) <= atol\n"
+                "def test_precision() -> None:\n"
+                "    if False:\n"
+                "        sys.exit(0)\n"
+                "    assert _close(1.0, 1.0, atol=1e-2)\n",
+                encoding="utf-8",
+            )
+            test_hits = detect_test_integrity_exploits(
+                repo,
+                head_sha,
+                ["src/../tests/test_sample.py"],
+            )
+            self.assertTrue(any("[exit-zero]: tests/test_sample.py:" in h for h in test_hits))
+            self.assertTrue(any("[relaxed-tolerance]: tests/test_sample.py:" in h for h in test_hits))
+
+            # Escaping relative paths, absolute paths, and escaping symlinks are rejected/skipped
+            escape_paths = ["../../outside.py", "tests/../../outside.py", str(outside_py)]
+            if os.name != "nt":
+                escape_link = repo / "src" / "ast_merge_gate" / "escape_link.py"
+                escape_link.symlink_to(outside_py)
+                escape_paths.append("src/ast_merge_gate/escape_link.py")
+
+            self.assertIsNone(check_loc_delta_budget(repo, head_sha, escape_paths, max_loc_delta=0))
+            self.assertEqual(detect_test_integrity_exploits(repo, head_sha, escape_paths), [])
 
 
 class TestSelectorGraph(unittest.TestCase):

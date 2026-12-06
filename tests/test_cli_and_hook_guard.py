@@ -1,8 +1,9 @@
-"""Tests for CLI modes, atomic receipts, and Antigravity / Claude Code PreToolUse hook guards."""
+"""Tests for CLI modes, atomic receipts, and Antigravity / Claude Code / Gemini CLI hook guards."""
 from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,9 +11,16 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from ast_merge_gate.adapters import evaluate_hook_payload, split_compound_shell_commands
+from ast_merge_gate.adapters import (
+    _verify_merge_receipt,
+    detect_harness,
+    evaluate_hook_payload,
+    split_compound_shell_commands,
+)
 from ast_merge_gate.cli import main as cli_main
-from ast_merge_gate.worktree import run_git
+from ast_merge_gate.config import MergeGateConfig, load_config
+from ast_merge_gate.runner import write_merge_receipt
+from ast_merge_gate.worktree import resolve_commit_sha, run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOK_SCRIPT = REPO_ROOT / "hooks" / "merge_gate_hook.py"
@@ -327,6 +335,314 @@ class TestCliAndHookGuard(unittest.TestCase):
             human_out = buf.getvalue()
             self.assertIn("  ~ DISCOUNTED BASE FAILURE:", human_out)
             self.assertIn("MERGE GATE PASSED", human_out)
+
+    def test_gemini_cli_before_tool_harness_path_norm_and_fast_short_circuit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _setup_repo(repo, enforce_hook=True)
+
+            # 1. detect_harness prioritizes Gemini CLI events before generic tool_name
+            for event_name in ("BeforeTool", "AfterTool", "BeforeToolSelection"):
+                self.assertEqual(
+                    detect_harness({
+                        "hook_event_name": event_name,
+                        "tool_name": "run_shell_command",
+                        "tool_input": {"command": "pytest -q"},
+                    }),
+                    "gemini-cli",
+                )
+            self.assertEqual(
+                detect_harness({"tool_name": "Bash", "tool_input": {"command": "pytest -q"}}),
+                "claude-code",
+            )
+
+            # 2. Gemini CLI BeforeTool denies unverified git merge (with non-canonical path)
+            non_canonical_dir = f"{repo}/src/.."
+            gemini_merge_payload = {
+                "hook_event_name": "BeforeTool",
+                "cwd": tmp,
+                "tool_name": "run_shell_command",
+                "tool_input": {
+                    "command": "git merge --no-ff feature/clean",
+                    "directory": non_canonical_dir,
+                },
+            }
+            deny_resp = evaluate_hook_payload(gemini_merge_payload)
+            self.assertEqual(deny_resp.get("decision"), "deny")
+            self.assertIn("ast-merge-gate", deny_resp.get("reason", ""))
+            self.assertNotIn("hookSpecificOutput", deny_resp)
+
+            # 3. Fast short-circuit on non-merge command, non-shell tool, AfterTool, BeforeToolSelection
+            for allow_payload in (
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(repo),
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "pytest -q tests/"},
+                },
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(repo),
+                    "tool_name": "read_file",
+                    "tool_input": {"path": "README.md"},
+                },
+                {
+                    "hook_event_name": "AfterTool",
+                    "cwd": str(repo),
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "git merge feature/clean"},
+                },
+                {
+                    "hook_event_name": "BeforeToolSelection",
+                    "cwd": str(repo),
+                },
+            ):
+                self.assertEqual(evaluate_hook_payload(allow_payload), {})
+
+            # 4. Run ast-merge-gate -> Gemini CLI BeforeTool allows with empty dict {}
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["feature/clean", "--cwd", str(repo)])
+            self.assertEqual(rc, 0)
+
+            self.assertEqual(evaluate_hook_payload(gemini_merge_payload), {})
+
+            proc_allow = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT)],
+                input=json.dumps(gemini_merge_payload),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc_allow.stdout), {})
+
+            # 5. Verify hooks/merge_gate_hook.py imports ONLY adapters (no heavy modules on non-merge)
+            probe_code = (
+                "import importlib.util, json, sys\n"
+                f"spec = importlib.util.spec_from_file_location('hook_probe', {str(HOOK_SCRIPT)!r})\n"
+                "assert spec and spec.loader\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "resp = mod.adapters.evaluate_hook_payload({\n"
+                "    'hook_event_name': 'BeforeTool',\n"
+                "    'tool_name': 'run_shell_command',\n"
+                "    'tool_input': {'command': 'git status'},\n"
+                "})\n"
+                "heavy = [m for m in ('ast_merge_gate.runner', 'ast_merge_gate.selector',\n"
+                "    'ast_merge_gate.ast_diff', 'ast_merge_gate.cli',\n"
+                "    'ast_merge_gate.config', 'ast_merge_gate.worktree') if m in sys.modules]\n"
+                "print(json.dumps({'resp': resp, 'heavy': heavy, 'has_adapters': 'ast_merge_gate.adapters' in sys.modules}))\n"
+            )
+            probe = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            probe_data = json.loads(probe.stdout)
+            self.assertEqual(probe_data["resp"], {})
+            self.assertTrue(probe_data["has_adapters"])
+            self.assertEqual(probe_data["heavy"], [])
+
+    def test_cli_max_loc_delta_and_no_exploit_check_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _setup_repo(repo, enforce_hook=False)
+
+            # Branch 1: adds 8 non-blank, non-comment LOC to src/app/mathmod.py
+            run_git(repo, "checkout", "-b", "feature/bloated", check=True)
+            (repo / "src" / "app" / "mathmod.py").write_text(
+                "def double_val(n: int) -> int:\n"
+                "    a = n\n"
+                "    b = a\n"
+                "    c = b\n"
+                "    d = c\n"
+                "    e = d\n"
+                "    f = e\n"
+                "    g = f\n"
+                "    return g + n\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/app/mathmod.py", check=True)
+            run_git(repo, "commit", "-m", "add extra source lines", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            # --max-loc-delta 3 fails (net delta is +7) and writes no PASS receipt
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_loc_fail = cli_main(
+                    ["feature/bloated", "--max-loc-delta", "3", "--json", "--cwd", str(repo)]
+                )
+            self.assertEqual(rc_loc_fail, 1)
+            loc_data = json.loads(buf.getvalue())
+            self.assertEqual(loc_data["status"], "FAIL")
+            self.assertIsNone(loc_data["receipt_written"])
+            self.assertIsNotNone(loc_data["loc_delta_violation"])
+            self.assertIn("LOC DELTA BUDGET EXCEEDED:", loc_data["loc_delta_violation"])
+            self.assertFalse((repo / ".agents" / "state" / "merge_gate_receipt.json").exists())
+
+            # --max-loc-delta 10 passes and writes PASS receipt
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_loc_pass = cli_main(
+                    ["feature/bloated", "--max-loc-delta", "10", "--json", "--cwd", str(repo)]
+                )
+            self.assertEqual(rc_loc_pass, 0)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "PASS")
+
+            # Branch 2: test file introduces sys.exit(0)
+            run_git(repo, "checkout", "-b", "feature/exit-exploit", check=True)
+            (repo / "tests" / "test_mathmod.py").write_text(
+                "import sys\n"
+                "import unittest\n"
+                "from app.mathmod import double_val\n\n"
+                "class TestMathMod(unittest.TestCase):\n"
+                "    def test_double(self) -> None:\n"
+                "        if False:\n"
+                "            sys.exit(0)\n"
+                "        self.assertEqual(double_val(4), 8)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_mathmod.py", check=True)
+            run_git(repo, "commit", "-m", "introduce sys.exit(0) in test", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            receipt_path = repo / ".agents" / "state" / "merge_gate_receipt.json"
+            if receipt_path.exists():
+                receipt_path.unlink()
+
+            # Default fails with exit 1, prints MERGE GATE FAILED, and writes no receipt
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_exp_fail = cli_main(["feature/exit-exploit", "--cwd", str(repo)])
+            self.assertEqual(rc_exp_fail, 1)
+            human_fail = buf.getvalue()
+            self.assertIn("TEST EXPLOIT [exit-zero]:", human_fail)
+            self.assertIn("MERGE GATE FAILED", human_fail)
+            self.assertFalse(receipt_path.exists())
+
+            # --no-exploit-check disables exploit check and allows PASS
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_exp_bypass = cli_main(
+                    ["feature/exit-exploit", "--no-exploit-check", "--json", "--cwd", str(repo)]
+                )
+            self.assertEqual(rc_exp_bypass, 0)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "PASS")
+
+    def test_receipt_path_containment_rejects_escape_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "nested" / "repo"
+            _setup_repo(repo, enforce_hook=True)
+
+            head_sha = resolve_commit_sha(repo, "HEAD")
+            branch_sha = resolve_commit_sha(repo, "feature/clean")
+            outside_receipt = base / "outside.json"
+            forged_payload = {
+                "status": "PASS",
+                "head_sha": head_sha,
+                "branch_sha": branch_sha,
+                "diff_sha256": "0" * 64,
+                "selected_tests": ["tests/test_mathmod.py"],
+                "elapsed_s": 0.01,
+                "timestamp_utc": "2026-01-01T00:00:00Z",
+            }
+
+            # 1. Parent traversal receipt_path ("../../outside.json") must fail closed
+            outside_receipt.write_text(json.dumps(forged_payload), encoding="utf-8")
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({
+                    "min_free_ram_gb": 0.01,
+                    "enforce_hook_before_merge": True,
+                    "receipt_path": "../../outside.json",
+                }),
+                encoding="utf-8",
+            )
+
+            decision = _verify_merge_receipt(repo, "feature/clean")
+            self.assertFalse(decision.allow)
+            self.assertIn("receipt_path", decision.reason)
+
+            hook_resp = evaluate_hook_payload({
+                "hookEventName": "PreToolUse",
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "git merge --no-ff feature/clean"},
+                },
+            })
+            self.assertEqual(hook_resp.get("decision"), "deny")
+
+            outside_receipt.unlink()
+            cfg_escape = load_config(repo)
+            self.assertEqual(cfg_escape.receipt_path, "../../outside.json")
+            with self.assertRaises(ValueError):
+                write_merge_receipt(
+                    repo,
+                    cfg_escape,
+                    head_sha=head_sha,
+                    branch_sha=branch_sha,
+                    diff_sha256="0" * 64,
+                    selected_tests=("tests/test_mathmod.py",),
+                    elapsed_s=0.01,
+                )
+            self.assertFalse(outside_receipt.exists())
+
+            # 2. Absolute receipt_path outside repo must fail closed in both verify and write
+            outside_receipt.write_text(json.dumps(forged_payload), encoding="utf-8")
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({
+                    "min_free_ram_gb": 0.01,
+                    "enforce_hook_before_merge": True,
+                    "receipt_path": str(outside_receipt),
+                }),
+                encoding="utf-8",
+            )
+            abs_decision = _verify_merge_receipt(repo, "feature/clean")
+            self.assertFalse(abs_decision.allow)
+
+            outside_receipt.unlink()
+            with self.assertRaises(ValueError):
+                write_merge_receipt(
+                    repo,
+                    MergeGateConfig(receipt_path=str(outside_receipt)),
+                    head_sha=head_sha,
+                    branch_sha=branch_sha,
+                    diff_sha256="0" * 64,
+                    selected_tests=("tests/test_mathmod.py",),
+                    elapsed_s=0.01,
+                )
+            self.assertFalse(outside_receipt.exists())
+
+            # 3. Symlink receipt_path escaping repo_root must fail closed on POSIX
+            if os.name != "nt":
+                outside_receipt.write_text(json.dumps(forged_payload), encoding="utf-8")
+                (repo / ".agents" / "merge-gate.json").write_text(
+                    json.dumps({
+                        "min_free_ram_gb": 0.01,
+                        "enforce_hook_before_merge": True,
+                        "receipt_path": ".agents/state/merge_gate_receipt.json",
+                    }),
+                    encoding="utf-8",
+                )
+                state_dir = repo / ".agents" / "state"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                receipt_link = state_dir / "merge_gate_receipt.json"
+                receipt_link.symlink_to(outside_receipt)
+
+                sym_decision = _verify_merge_receipt(repo, "feature/clean")
+                self.assertFalse(sym_decision.allow)
+                with self.assertRaises(ValueError):
+                    write_merge_receipt(
+                        repo,
+                        load_config(repo),
+                        head_sha=head_sha,
+                        branch_sha=branch_sha,
+                        diff_sha256="0" * 64,
+                        selected_tests=("tests/test_mathmod.py",),
+                        elapsed_s=0.01,
+                    )
 
 
 if __name__ == "__main__":

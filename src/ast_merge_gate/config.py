@@ -4,12 +4,13 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import posixpath
 import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 DEFAULT_SOURCE_GLOBS: tuple[str, ...] = ("src/**/*.py",)
@@ -60,6 +61,8 @@ class MergeGateConfig:
     max_parallel_files: int = 1
     per_file_timeout_seconds: int = 300
     fail_on_new_skips: bool = True
+    fail_on_test_exploits: bool = True
+    max_loc_delta: int | None = None
     discount_base_failures: bool = False
     ignore_symlink_excludes: tuple[str, ...] = DEFAULT_IGNORE_SYMLINK_EXCLUDES
     test_env: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_TEST_ENV))
@@ -70,11 +73,49 @@ class MergeGateConfig:
 
 
 def normalize_posix_rel(path_str: str) -> str:
-    """Normalize a relative path to POSIX forward slashes without leading './'."""
-    norm = path_str.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm.lstrip("/")
+    """Canonicalize a path string to POSIX form via ``posixpath.normpath``."""
+    raw = path_str.strip().replace("\\", "/")
+    if not raw:
+        return ""
+    norm = posixpath.normpath(raw)
+    if norm == ".":
+        return ""
+    return norm
+
+
+def is_contained_relative_posix(path_str: str) -> bool:
+    """Return True when ``path_str`` normalizes to a non-empty relative path without parent escape."""
+    raw = path_str.strip()
+    if not raw or "\x00" in raw:
+        return False
+    if Path(raw).is_absolute():
+        return False
+    norm = normalize_posix_rel(raw)
+    if not norm or norm == ".." or norm.startswith(("/", "../")):
+        return False
+    win = PureWindowsPath(norm)
+    return not win.is_absolute() and not win.drive
+
+
+def resolve_contained_path(root: Path, rel_path: str) -> tuple[str, Path] | None:
+    """Canonicalize ``rel_path`` and verify the resolved target stays strictly inside ``root``.
+
+    Returns ``(canonical_posix_rel, resolved_target)`` or ``None`` if ``rel_path`` is empty,
+    absolute, traverses above ``root``, or resolves outside ``root.resolve()`` (including via
+    symlinks).
+    """
+    if not is_contained_relative_posix(rel_path):
+        return None
+    norm = normalize_posix_rel(rel_path)
+    resolved_root = root.resolve()
+    try:
+        resolved_target = (resolved_root / norm).resolve()
+        resolved_target.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+    if resolved_target == resolved_root:
+        return None
+    return norm, resolved_target
 
 
 @functools.lru_cache(maxsize=512)
@@ -137,7 +178,7 @@ def matches_any_glob(rel_posix: str, globs: Sequence[str]) -> bool:
 def is_source_file(rel_posix: str, cfg: MergeGateConfig, repo_root: Path) -> bool:
     """Return True when ``rel_posix`` is a Python source module for AST diffing."""
     norm = normalize_posix_rel(rel_posix)
-    if not norm.endswith(".py"):
+    if not is_contained_relative_posix(norm) or not norm.endswith(".py"):
         return False
     if matches_any_glob(norm, cfg.test_globs):
         return False
@@ -638,6 +679,15 @@ def _overlay_layer(state: dict[str, Any], layer: Mapping[str, Any]) -> None:
             state["per_file_timeout_seconds"] = max(1, int(layer["per_file_timeout_seconds"]))
     if "fail_on_new_skips" in layer and isinstance(layer["fail_on_new_skips"], bool):
         state["fail_on_new_skips"] = layer["fail_on_new_skips"]
+    if "fail_on_test_exploits" in layer and isinstance(layer["fail_on_test_exploits"], bool):
+        state["fail_on_test_exploits"] = layer["fail_on_test_exploits"]
+    if "max_loc_delta" in layer:
+        raw_loc = layer["max_loc_delta"]
+        if raw_loc is None:
+            state["max_loc_delta"] = None
+        elif not isinstance(raw_loc, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                state["max_loc_delta"] = int(raw_loc)
     if "discount_base_failures" in layer and isinstance(layer["discount_base_failures"], bool):
         state["discount_base_failures"] = layer["discount_base_failures"]
     if "ignore_symlink_excludes" in layer:
@@ -679,6 +729,8 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         "max_parallel_files": 1,
         "per_file_timeout_seconds": 300,
         "fail_on_new_skips": True,
+        "fail_on_test_exploits": True,
+        "max_loc_delta": None,
         "discount_base_failures": False,
         "ignore_symlink_excludes": DEFAULT_IGNORE_SYMLINK_EXCLUDES,
         "test_env": dict(DEFAULT_TEST_ENV),
@@ -706,6 +758,8 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         max_parallel_files=state["max_parallel_files"],
         per_file_timeout_seconds=state["per_file_timeout_seconds"],
         fail_on_new_skips=state["fail_on_new_skips"],
+        fail_on_test_exploits=state["fail_on_test_exploits"],
+        max_loc_delta=state["max_loc_delta"],
         discount_base_failures=state["discount_base_failures"],
         ignore_symlink_excludes=state["ignore_symlink_excludes"],
         test_env=state["test_env"],

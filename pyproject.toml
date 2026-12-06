@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ast-merge-gate"
-version = "0.1.0"
-description = "Zero-dependency AST-scoped test selector, ephemeral git worktree trial-merge runner, and PreToolUse receipt guard for Python repositories (pure Python stdlib)."
+version = "0.2.0"
+description = "Zero-dependency AST-scoped test selector, ephemeral git worktree trial-merge runner, test-integrity exploit guard, and PreToolUse/BeforeTool receipt guard for Python repositories (pure Python stdlib)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -17,6 +17,7 @@ keywords = [
     "test-selection",
     "antigravity",
     "claude-code",
+    "gemini-cli",
     "hooks",
 ]
 classifiers = [

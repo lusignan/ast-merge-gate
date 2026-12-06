@@ -19,7 +19,13 @@ from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .config import MergeGateConfig, RuledFailingEntry, normalize_posix_rel
+from .ast_diff import (
+    check_loc_delta_budget as check_loc_delta_budget,
+)
+from .ast_diff import (
+    detect_test_integrity_exploits as detect_test_integrity_exploits,
+)
+from .config import MergeGateConfig, RuledFailingEntry, normalize_posix_rel, resolve_contained_path
 from .selector import SelectionPlan
 from .worktree import ephemeral_worktree
 
@@ -139,6 +145,8 @@ class GateRunReport:
     discounted_failures: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
     new_skips: tuple[str, ...] = ()
+    test_exploits: tuple[str, ...] = ()
+    loc_delta_violation: str | None = None
     missing_always_run: tuple[str, ...] = ()
     refusal_reason: str = ""
     conflicts: tuple[str, ...] = ()
@@ -173,6 +181,8 @@ class GateRunReport:
             "discounted_failures": list(self.discounted_failures),
             "notices": list(self.notices),
             "new_skips": list(self.new_skips),
+            "test_exploits": list(self.test_exploits),
+            "loc_delta_violation": self.loc_delta_violation,
             "missing_always_run": list(self.missing_always_run),
             "refusal_reason": self.refusal_reason,
             "conflicts": list(self.conflicts),
@@ -469,9 +479,11 @@ def _parse_pytest_summary_fallback(
         if not m:
             continue
         kind, node = m.group(1), m.group(2)
-        norm_node = normalize_posix_rel(node)
-        if "::" not in norm_node:
-            norm_node = f"{normalize_posix_rel(rel_test_file)}::{norm_node}"
+        if "::" in node:
+            file_part, rest = node.split("::", 1)
+            norm_node = f"{normalize_posix_rel(file_part)}::{rest}"
+        else:
+            norm_node = f"{normalize_posix_rel(rel_test_file)}::{node}"
         if kind == "FAILED":
             failed.append(norm_node)
         elif kind == "ERROR":
@@ -863,19 +875,21 @@ def baseline_compare(
                 continue
             node_id = item[len("FAILED: ") :]
             test_file = node_to_file.get(node_id) or normalize_posix_rel(node_id.split("::", 1)[0])
-            if not (wt_path / test_file).is_file():
+            contained = resolve_contained_path(wt_path, test_file)
+            if contained is None or not contained[1].is_file():
                 remaining.append(item)
                 continue
-            base_res = cache.get(test_file)
+            canon_test_file = contained[0]
+            base_res = cache.get(canon_test_file)
             if base_res is None:
                 base_res = run_single_test_file(
                     wt_path,
-                    test_file,
+                    canon_test_file,
                     cfg,
                     python_exe=python_exe,
                     use_pytest=use_pytest,
                 )
-                cache[test_file] = base_res
+                cache[canon_test_file] = base_res
             base_bad = set(base_res.failed) | set(base_res.errors)
             base_passed = set(base_res.passed)
             if node_id in base_bad and node_id not in base_passed:
@@ -917,12 +931,12 @@ def detect_new_skips(
     def _evaluate(wt_path: Path) -> list[str]:
         new_skips: list[str] = []
         for res in files_with_skips:
-            norm_tf = normalize_posix_rel(res.test_file)
-            base_file = wt_path / norm_tf
-            if not base_file.is_file():
+            contained = resolve_contained_path(wt_path, res.test_file)
+            if contained is None or not contained[1].is_file():
                 for node in res.skipped:
                     new_skips.append(f"NEW SKIP: {node}")
                 continue
+            norm_tf = contained[0]
             base_res = cache.get(norm_tf)
             if base_res is None:
                 base_res = run_single_test_file(
@@ -1046,6 +1060,21 @@ def execute_test_plan(
     for missing in plan.missing_always_run:
         failures.append(f"MISSING ALWAYS_RUN: {missing}")
 
+    if cfg.fail_on_test_exploits and plan.changed_files:
+        failures.extend(
+            detect_test_integrity_exploits(work_dir, baseline_ref, plan.changed_files)
+        )
+
+    if cfg.max_loc_delta is not None:
+        loc_err = check_loc_delta_budget(
+            work_dir,
+            baseline_ref,
+            plan.changed_files,
+            cfg.max_loc_delta,
+        )
+        if loc_err is not None:
+            failures.append(loc_err)
+
     return ordered_results, failures, exempted, discounted, notices, new_skips
 
 
@@ -1060,7 +1089,12 @@ def write_merge_receipt(
     elapsed_s: float,
 ) -> Path:
     """Atomically write the PASS merge receipt JSON file."""
-    receipt_file = (repo_root / cfg.receipt_path).resolve()
+    contained = resolve_contained_path(repo_root, cfg.receipt_path)
+    if contained is None:
+        raise ValueError(
+            f"Refusing to write merge receipt outside repository root: {cfg.receipt_path!r}"
+        )
+    _, receipt_file = contained
     receipt_file.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "status": "PASS",

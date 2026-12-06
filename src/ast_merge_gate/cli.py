@@ -75,6 +75,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Discount unexempted test failures that already fail identically on the baseline ref.",
     )
     parser.add_argument(
+        "--max-loc-delta",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Fail the gate if net non-blank, non-comment Python source LOC delta exceeds N.",
+    )
+    parser.add_argument(
+        "--no-exploit-check",
+        action="store_true",
+        default=False,
+        help="Disable AST-based test-integrity exploit checks for this run.",
+    )
+    parser.add_argument(
         "--json",
         dest="json_output",
         action="store_true",
@@ -120,6 +133,17 @@ def _collect_two_rev_diffs(
     return diffs
 
 
+def _extract_integrity_violations(
+    failures: Sequence[str],
+) -> tuple[tuple[str, ...], str | None]:
+    exploits = tuple(item for item in failures if item.startswith("TEST EXPLOIT"))
+    loc_err = next(
+        (item for item in failures if item.startswith("LOC DELTA BUDGET EXCEEDED:")),
+        None,
+    )
+    return exploits, loc_err
+
+
 def run_gate(
     *,
     cwd: Path,
@@ -130,6 +154,8 @@ def run_gate(
     jobs: int | None = None,
     force_unittest: bool = False,
     discount_base_failures: bool | None = None,
+    max_loc_delta: int | None = None,
+    fail_on_test_exploits: bool | None = None,
 ) -> GateRunReport:
     """Execute the full ast-merge-gate workflow and return a structured :class:`GateRunReport`."""
     t0 = time.monotonic()
@@ -166,6 +192,10 @@ def run_gate(
     cfg = load_config(repo_root)
     if discount_base_failures is not None:
         cfg = dataclasses.replace(cfg, discount_base_failures=discount_base_failures)
+    if max_loc_delta is not None:
+        cfg = dataclasses.replace(cfg, max_loc_delta=max_loc_delta)
+    if fail_on_test_exploits is not None:
+        cfg = dataclasses.replace(cfg, fail_on_test_exploits=fail_on_test_exploits)
 
     if not list_only:
         safety_err = _check_preflight_safety(repo_root, cfg)
@@ -234,6 +264,7 @@ def run_gate(
         )
         elapsed = time.monotonic() - t0
         if failures:
+            test_exploits, loc_delta_violation = _extract_integrity_violations(failures)
             return GateRunReport(
                 status="FAIL",
                 exit_code=1,
@@ -244,6 +275,8 @@ def run_gate(
                 discounted_failures=tuple(discounted),
                 notices=tuple(notices),
                 new_skips=tuple(new_skips),
+                test_exploits=test_exploits,
+                loc_delta_violation=loc_delta_violation,
                 missing_always_run=plan.missing_always_run,
                 elapsed_s=elapsed,
                 head_sha=head_sha,
@@ -337,6 +370,7 @@ def run_gate(
         )
         elapsed = time.monotonic() - t0
         if failures:
+            test_exploits, loc_delta_violation = _extract_integrity_violations(failures)
             return GateRunReport(
                 status="FAIL",
                 exit_code=1,
@@ -347,6 +381,8 @@ def run_gate(
                 discounted_failures=tuple(discounted),
                 notices=tuple(notices),
                 new_skips=tuple(new_skips),
+                test_exploits=test_exploits,
+                loc_delta_violation=loc_delta_violation,
                 missing_always_run=plan.missing_always_run,
                 elapsed_s=elapsed,
                 head_sha=head_sha,
@@ -434,6 +470,7 @@ def run_gate(
 
     elapsed = time.monotonic() - t0
     if failures:
+        test_exploits, loc_delta_violation = _extract_integrity_violations(failures)
         return GateRunReport(
             status="FAIL",
             exit_code=1,
@@ -444,6 +481,8 @@ def run_gate(
             discounted_failures=tuple(discounted),
             notices=tuple(notices),
             new_skips=tuple(new_skips),
+            test_exploits=test_exploits,
+            loc_delta_violation=loc_delta_violation,
             missing_always_run=plan.missing_always_run,
             elapsed_s=elapsed,
             head_sha=head_sha,
@@ -540,6 +579,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         list_only=bool(args.list_only),
         jobs=args.jobs,
         discount_base_failures=True if args.discount_base_failures else None,
+        max_loc_delta=args.max_loc_delta,
+        fail_on_test_exploits=False if args.no_exploit_check else None,
     )
 
     if args.json_output:

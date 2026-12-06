@@ -12,7 +12,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .ast_diff import changed_symbols
-from .config import MergeGateConfig, compile_glob, is_source_file, matches_any_glob, normalize_posix_rel
+from .config import (
+    MergeGateConfig,
+    compile_glob,
+    is_source_file,
+    matches_any_glob,
+    normalize_posix_rel,
+    resolve_contained_path,
+)
 
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", re.ASCII)
 _SHORT_CALL_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]{0,2})\s*\(", re.ASCII)
@@ -964,11 +971,11 @@ def select_tests_for_changes(
 
     missing_always_run: list[str] = []
     for rel in cfg.always_run:
-        norm_rel = normalize_posix_rel(rel)
-        if (target_root / norm_rel).is_file():
-            reasons_map[norm_rel].add("always_run")
+        contained = resolve_contained_path(target_root, rel)
+        if contained is not None and contained[1].is_file():
+            reasons_map[contained[0]].add("always_run")
         else:
-            missing_always_run.append(norm_rel)
+            missing_always_run.append(normalize_posix_rel(rel) or rel)
             full_suite = True
 
     helper_set = set(idx.helper_files)
@@ -982,8 +989,9 @@ def select_tests_for_changes(
             continue
 
         if matches_any_glob(rel, cfg.test_globs):
-            if new_src is not None and (target_root / rel).is_file():
-                reasons_map[rel].add("test_modified")
+            contained_test = resolve_contained_path(target_root, rel)
+            if new_src is not None and contained_test is not None and contained_test[1].is_file():
+                reasons_map[contained_test[0]].add("test_modified")
             continue
 
         if rel in helper_set or (rel.startswith("tests/") and rel.endswith(".py")):
@@ -1018,8 +1026,9 @@ def select_tests_for_changes(
 
     existing_reasons: dict[str, tuple[str, ...]] = {}
     for test_file in sorted(reasons_map):
-        if (target_root / test_file).is_file():
-            existing_reasons[test_file] = tuple(sorted(reasons_map[test_file]))
+        contained_tf = resolve_contained_path(target_root, test_file)
+        if contained_tf is not None and contained_tf[1].is_file():
+            existing_reasons[contained_tf[0]] = tuple(sorted(reasons_map[test_file]))
 
     return SelectionPlan(
         selected=tuple(existing_reasons.keys()),
@@ -1043,11 +1052,11 @@ def select_tests_from_symbols(
 
     missing_always_run: list[str] = []
     for rel in cfg.always_run:
-        norm_rel = normalize_posix_rel(rel)
-        if (target_root / norm_rel).is_file():
-            reasons_map[norm_rel].add("always_run")
+        contained = resolve_contained_path(target_root, rel)
+        if contained is not None and contained[1].is_file():
+            reasons_map[contained[0]].add("always_run")
         else:
-            missing_always_run.append(norm_rel)
+            missing_always_run.append(normalize_posix_rel(rel) or rel)
             full_suite = True
 
     if full_suite:
@@ -1058,11 +1067,11 @@ def select_tests_from_symbols(
             for test_file in index.resolve_symbol(sym):
                 reasons_map[test_file].add(sym)
 
-    existing_reasons = {
-        tf: tuple(sorted(reasons))
-        for tf, reasons in sorted(reasons_map.items())
-        if (target_root / tf).is_file()
-    }
+    existing_reasons: dict[str, tuple[str, ...]] = {}
+    for tf, reasons in sorted(reasons_map.items()):
+        contained_tf = resolve_contained_path(target_root, tf)
+        if contained_tf is not None and contained_tf[1].is_file():
+            existing_reasons[contained_tf[0]] = tuple(sorted(reasons))
     return SelectionPlan(
         selected=tuple(existing_reasons.keys()),
         reasons=existing_reasons,

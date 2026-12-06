@@ -1,16 +1,28 @@
-"""Cross-harness PreToolUse receipt guard for Google Antigravity and Claude Code."""
+"""Cross-harness PreToolUse/BeforeTool receipt guard for Antigravity, Claude Code, and Gemini CLI."""
 from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import load_config
-from .worktree import WorktreeError, resolve_commit_sha, resolve_repo_root
+_GEMINI_CLI_EVENTS: frozenset[str] = frozenset({
+    "BeforeTool",
+    "AfterTool",
+    "BeforeToolSelection",
+})
+
+_GEMINI_SHELL_TOOLS: frozenset[str] = frozenset({
+    "run_shell_command",
+    "shell",
+    "run_command",
+    "Bash",
+    "bash",
+})
 
 _ALWAYS_SAFE_MERGE_FLAGS: frozenset[str] = frozenset({
     "--abort",
@@ -55,8 +67,25 @@ class GuardDecision:
     repo_root: str = ""
 
 
+def _canonicalize_path(raw: str | Path, base_dir: Path | None = None) -> Path:
+    """Canonicalize a path lexically via ``posixpath.normpath``."""
+    raw_str = os.path.expanduser(str(raw)).replace("\\", "/")
+    if not raw_str:
+        raw_str = os.getcwd().replace("\\", "/")
+    candidate = Path(raw_str)
+    if not candidate.is_absolute() and base_dir is not None:
+        base_str = str(base_dir).replace("\\", "/")
+        combined = f"{base_str}/{raw_str}"
+    else:
+        combined = raw_str
+    return Path(posixpath.normpath(combined))
+
+
 def detect_harness(payload: Mapping[str, Any]) -> str:
-    """Detect whether a PreToolUse JSON payload came from Antigravity or Claude Code."""
+    """Detect whether a hook JSON payload came from Gemini CLI, Antigravity, or Claude Code."""
+    event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+    if isinstance(event_name, str) and event_name in _GEMINI_CLI_EVENTS:
+        return "gemini-cli"
     if "hookEventName" in payload or "toolCall" in payload:
         return "antigravity"
     if "hook_event_name" in payload or "tool_name" in payload or "tool_input" in payload:
@@ -66,6 +95,10 @@ def detect_harness(payload: Mapping[str, Any]) -> str:
 
 def format_hook_response(harness: str, decision: GuardDecision) -> dict[str, Any]:
     """Format a :class:`GuardDecision` for the detected harness wire schema."""
+    if harness == "gemini-cli":
+        if decision.allow:
+            return {}
+        return {"decision": "deny", "reason": decision.reason}
     if harness == "claude-code":
         if decision.allow:
             return {}
@@ -85,13 +118,38 @@ def _extract_command_and_cwd(payload: Mapping[str, Any], harness: str) -> tuple[
     """Extract shell command line and starting working directory from a hook payload."""
     command = ""
     raw_cwd: str | None = None
+    default_dir = _canonicalize_path(os.getcwd())
+
+    if harness == "gemini-cli":
+        event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+        if event_name in ("AfterTool", "BeforeToolSelection"):
+            return "", default_dir
+        tool_name = str(payload.get("tool_name") or "")
+        if tool_name and tool_name not in _GEMINI_SHELL_TOOLS:
+            return "", default_dir
+        cval = payload.get("cwd")
+        payload_dir = _canonicalize_path(cval) if isinstance(cval, str) and cval.strip() else default_dir
+        tool_input = payload.get("tool_input")
+        base_dir = payload_dir
+        if isinstance(tool_input, Mapping):
+            for key in ("command", "CommandLine", "commandLine"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    command = val
+                    break
+            for dkey in ("directory", "cwd", "Cwd", "dir_path"):
+                dval = tool_input.get(dkey)
+                if isinstance(dval, str) and dval.strip():
+                    base_dir = _canonicalize_path(dval, payload_dir)
+                    break
+        return command, base_dir
 
     if harness == "antigravity":
         tool_call = payload.get("toolCall")
         if isinstance(tool_call, Mapping):
             tool_name = str(tool_call.get("name") or "")
             if tool_name and tool_name != "run_command":
-                return "", Path(os.getcwd())
+                return "", default_dir
             args = tool_call.get("args")
             if isinstance(args, Mapping):
                 for key in ("CommandLine", "commandLine", "command"):
@@ -115,7 +173,7 @@ def _extract_command_and_cwd(payload: Mapping[str, Any], harness: str) -> tuple[
     else:
         tool_name = str(payload.get("tool_name") or "")
         if tool_name and tool_name != "Bash":
-            return "", Path(os.getcwd())
+            return "", default_dir
         tool_input = payload.get("tool_input")
         if isinstance(tool_input, Mapping):
             val = tool_input.get("command")
@@ -125,7 +183,7 @@ def _extract_command_and_cwd(payload: Mapping[str, Any], harness: str) -> tuple[
         if isinstance(cval, str) and cval.strip():
             raw_cwd = cval
 
-    base_dir = Path(raw_cwd).expanduser() if raw_cwd else Path(os.getcwd())
+    base_dir = _canonicalize_path(raw_cwd) if raw_cwd else default_dir
     return command, base_dir
 
 
@@ -224,19 +282,17 @@ def _parse_git_invocation(
     if exe not in ("git", "git.exe"):
         return None
 
-    effective_dir = current_dir
+    effective_dir = _canonicalize_path(current_dir)
     i = 1
     n = len(tokens)
     while i < n:
         tok = tokens[i]
         if tok == "-C" and i + 1 < n:
-            raw_dir = Path(tokens[i + 1]).expanduser()
-            effective_dir = raw_dir if raw_dir.is_absolute() else (effective_dir / raw_dir)
+            effective_dir = _canonicalize_path(tokens[i + 1], effective_dir)
             i += 2
             continue
         if tok.startswith("-C") and len(tok) > 2:
-            raw_dir = Path(tok[2:]).expanduser()
-            effective_dir = raw_dir if raw_dir.is_absolute() else (effective_dir / raw_dir)
+            effective_dir = _canonicalize_path(tok[2:], effective_dir)
             i += 1
             continue
         if tok in _GIT_GLOBAL_VALUE_OPTIONS and i + 1 < n:
@@ -293,9 +349,25 @@ def _extract_merge_branches(args: list[str]) -> tuple[bool, list[str]]:
 
 
 def _verify_merge_receipt(repo_root: Path, branch_ref: str) -> GuardDecision:
+    from .config import load_config, resolve_contained_path
+    from .worktree import WorktreeError, resolve_commit_sha
+
     cfg = load_config(repo_root)
     if not cfg.enforce_hook_before_merge:
         return GuardDecision(allow=True, repo_root=str(repo_root))
+
+    contained = resolve_contained_path(repo_root, cfg.receipt_path)
+    if contained is None:
+        return GuardDecision(
+            allow=False,
+            reason=(
+                f"ast-merge-gate blocked `git merge {branch_ref}`: configured receipt_path "
+                f"{cfg.receipt_path!r} escapes repository root."
+            ),
+            branch=branch_ref,
+            repo_root=str(repo_root),
+        )
+    _, receipt_file = contained
 
     try:
         current_head = resolve_commit_sha(repo_root, "HEAD")
@@ -320,7 +392,6 @@ def _verify_merge_receipt(repo_root: Path, branch_ref: str) -> GuardDecision:
             repo_root=str(repo_root),
         )
 
-    receipt_file = repo_root / cfg.receipt_path
     if not receipt_file.is_file():
         return GuardDecision(
             allow=False,
@@ -380,7 +451,9 @@ def _verify_merge_receipt(repo_root: Path, branch_ref: str) -> GuardDecision:
 
 def evaluate_shell_command(command: str, start_dir: Path) -> GuardDecision:
     """Inspect a compound shell command and verify receipts for any guarded ``git merge``."""
-    current_dir = start_dir
+    if "merge" not in command:
+        return GuardDecision(allow=True)
+    current_dir = _canonicalize_path(start_dir)
     for segment in split_compound_shell_commands(command):
         try:
             tokens = shlex.split(segment)
@@ -391,8 +464,7 @@ def evaluate_shell_command(command: str, start_dir: Path) -> GuardDecision:
             continue
 
         if tokens[0] == "cd" and len(tokens) >= 2:
-            raw_target = Path(tokens[1]).expanduser()
-            current_dir = raw_target if raw_target.is_absolute() else (current_dir / raw_target)
+            current_dir = _canonicalize_path(tokens[1], current_dir)
             continue
 
         parsed_git = _parse_git_invocation(tokens, current_dir)
@@ -405,6 +477,9 @@ def evaluate_shell_command(command: str, start_dir: Path) -> GuardDecision:
         is_safe, branches = _extract_merge_branches(sub_args)
         if is_safe:
             continue
+
+        from .config import load_config
+        from .worktree import WorktreeError, resolve_repo_root
 
         try:
             repo_root = resolve_repo_root(effective_dir)
@@ -434,10 +509,10 @@ def evaluate_shell_command(command: str, start_dir: Path) -> GuardDecision:
 
 
 def evaluate_hook_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Evaluate a raw Antigravity or Claude Code ``PreToolUse`` hook payload."""
+    """Evaluate a raw Antigravity, Claude Code, or Gemini CLI hook payload."""
     harness = detect_harness(payload)
     command, start_dir = _extract_command_and_cwd(payload, harness)
-    if not command.strip():
+    if not command.strip() or "merge" not in command:
         return format_hook_response(harness, GuardDecision(allow=True))
     decision = evaluate_shell_command(command, start_dir)
     return format_hook_response(harness, decision)
