@@ -5,20 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ast-merge-gate"
 version = "0.2.0"
-description = "Zero-dependency AST-scoped test selector, ephemeral git worktree trial-merge runner, test-integrity exploit guard, and PreToolUse/BeforeTool receipt guard for Python repositories (pure Python stdlib)."
+description = "Python stdlib 1-hop reverse AST test selector (mock-aware), anti-Goodhart test-tampering gate & detached git worktree trial-merge runner"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
+    "ai-agents",
     "ast",
-    "git-worktree",
-    "merge-gate",
+    "static-analysis",
     "test-selection",
-    "antigravity",
+    "git-worktree",
+    "ci-cd",
     "claude-code",
     "gemini-cli",
-    "hooks",
+    "antigravity",
+    "zero-dependencies",
+    "developer-tools",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
