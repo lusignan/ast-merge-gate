@@ -5,21 +5,21 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ast-merge-gate"
 version = "0.2.0"
-description = "Python stdlib 1-hop reverse AST test selector (mock-aware), anti-Goodhart test-tampering gate & detached git worktree trial-merge runner"
+description = "Run only impacted Python tests & block fake-green agent diffs: mock-aware AST test selector, tampering guard & git worktree trial merge"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
+    "claude-code",
+    "antigravity",
+    "gemini-cli",
     "ai-agents",
     "ast",
     "static-analysis",
     "test-selection",
     "git-worktree",
     "ci-cd",
-    "claude-code",
-    "gemini-cli",
-    "antigravity",
     "zero-dependencies",
     "developer-tools",
 ]
