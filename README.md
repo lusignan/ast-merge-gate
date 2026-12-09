@@ -1,8 +1,6 @@
 <p align="left">
-  <a href="#readme"><img alt="ast-merge-gate" src="assets/logo.svg" height="72"></a>
+  <a href="#readme"><img alt="ast-merge-gate" src="assets/logo.svg" height="96"></a>
 </p>
-
-# AST Merge Gate
 
 Merging agent-authored branches usually breaks at one of two extremes: running an entire test suite on every small edit stalls velocity, while ad-hoc in-place testing mutates the main checkout and misses weakened test assertions (`atol`/`rtol` loosening, `sys.exit(0)`, or silent skips). **`ast-merge-gate`** is a zero-dependency Python 3.9+ stdlib merge gate that diffs Python ASTs to run only impacted tests, blocks test-assertion tampering, and validates candidate merges inside ephemeral detached `git worktree` checkouts at **`1.225 ms` warm selection p50** and **`0` LLM tokens**.
 
@@ -53,7 +51,7 @@ Replayed read-only across real consecutive `parent->child` commits on `HEAD` (`g
 | [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..d88a358`, `26` commits) | 25 | 10 | 250 | **162** | **35.2%** | 7 | 2 | 16 (`9` config/trigger, `7` full-reach) |
 | [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..37e9d80`, `10` commits) | 9 | 5 | 45 | **30** | **33.3%** | 3 | 0 | 6 (`4` config/trigger, `2` full-reach) |
 
-On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`171` unit tests across `10` test modules), read-only replay across all `25` consecutive commit transitions completes in **`1,386.27 ms`** (`148.06 ms` index build; `864.24 ms` AST selection; `0` LLM tokens), cutting test-file executions by **`35.2%`** (`162` vs. `250`) while skipping `100%` of tests on `7` doc/asset commits, running surgical subsets on `2` code commits, and failing closed to the full suite on all `9` config/trigger commits plus `7` full-reach commits. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate), replay across all `9` commit transitions completes in **`356.93 ms`**, cutting test-file executions by **`33.3%`** (`30` vs. `45`).
+On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (at `d88a358`: `10` test modules, `171` cases), read-only replay across all `25` consecutive commit transitions completes in **`1,386.27 ms`** (`148.06 ms` index build; `864.24 ms` AST selection; `0` LLM tokens), cutting test-file executions by **`35.2%`** (`162` vs. `250`) while skipping `100%` of tests on `7` doc/asset commits, running surgical subsets on `2` code commits, and failing closed to the full suite on all `9` config/trigger commits plus `7` full-reach commits. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate), replay across all `9` commit transitions completes in **`356.93 ms`**, cutting test-file executions by **`33.3%`** (`30` vs. `45`).
 
 ---
 
@@ -275,9 +273,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [
 
 | Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
 |---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `171` tests |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | **[`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate)** | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `90` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `94` tests |
 | [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
 | [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
 
