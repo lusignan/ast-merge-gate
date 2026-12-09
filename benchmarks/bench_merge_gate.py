@@ -184,13 +184,13 @@ def run_benchmark(
         ("warm_docstring_only_noop (1 module)", iterations, doc_times_ms),
     ]
     warm_summaries: list[tuple[str, float, float]] = []
-    for idx, (label, count, samples) in enumerate(rows):
+    for row_idx, (label, count, samples) in enumerate(rows):
         p50 = statistics.median(samples)
         p95 = _percentile(samples, 95.0)
         p99 = _percentile(samples, 99.0)
         mx = max(samples)
         print(f"| {label} | {count} | {p50:.3f} | {p95:.3f} | {p99:.3f} | {mx:.3f} |")
-        if idx >= 1:
+        if row_idx >= 1:
             warm_summaries.append((label, p50, p99))
 
     # Gate assertions against the warm AST diff + reverse-index selection workloads.

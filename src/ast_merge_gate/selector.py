@@ -4,14 +4,14 @@ from __future__ import annotations
 import ast
 import os
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .ast_diff import changed_symbols
+from .ast_diff import changed_symbols, has_semantic_ast_change, module_stem_for_path
 from .config import (
     MergeGateConfig,
     compile_glob,
@@ -51,6 +51,8 @@ _SKIP_WALK_DIRS: frozenset[str] = frozenset({
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".tox",
+    ".nox",
     ".agents",
     ".claude",
     "node_modules",
@@ -69,6 +71,7 @@ class SelectionPlan(Mapping[str, tuple[str, ...]]):
     changed_symbols: tuple[str, ...]
     full_suite_triggered: bool
     missing_always_run: tuple[str, ...] = ()
+    has_semantic_source_changes: bool = False
 
     def __getitem__(self, key: str) -> tuple[str, ...]:
         return self.reasons[key]
@@ -87,6 +90,7 @@ class SelectionPlan(Mapping[str, tuple[str, ...]]):
             "changed_symbols": list(self.changed_symbols),
             "full_suite_triggered": self.full_suite_triggered,
             "missing_always_run": list(self.missing_always_run),
+            "has_semantic_source_changes": self.has_semantic_source_changes,
         }
 
 
@@ -280,7 +284,35 @@ def _unwind_attr_chain(node: ast.Attribute) -> list[str] | None:
     return None
 
 
-def _extract_from_ast(tree: ast.AST) -> CodeReferences:
+def _resolve_import_from_base(
+    importer_mod: str,
+    is_package: bool,
+    module: str | None,
+    level: int,
+) -> str:
+    """Resolve an ``ast.ImportFrom`` base module path for absolute or relative imports."""
+    mod_clean = (module or "").strip()
+    if level <= 0:
+        return mod_clean
+    if not importer_mod:
+        return ""
+    mod_parts = importer_mod.split(".")
+    pkg_parts = mod_parts if is_package else mod_parts[:-1]
+    up = level - 1
+    if up > len(pkg_parts):
+        return ""
+    base_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
+    if mod_clean:
+        base_parts.extend(s for s in mod_clean.split(".") if s)
+    return ".".join(base_parts)
+
+
+def _extract_from_ast(
+    tree: ast.AST,
+    *,
+    importer_mod: str = "",
+    is_package: bool = False,
+) -> CodeReferences:
     """Walk ``tree`` collecting only executable code references while ignoring comments/strings."""
     idents: set[str] = set()
     short_calls: set[str] = set()
@@ -356,6 +388,17 @@ def _extract_from_ast(tree: ast.AST) -> CodeReferences:
                 if len(seg) >= 4:
                     idents.add(seg)
             _add_dotted_slices(mod_segs, dotted)
+
+            resolved_base = (
+                _resolve_import_from_base(importer_mod, is_package, node.module, node.level)
+                if node.level > 0 and importer_mod
+                else ""
+            )
+            res_segs = [s for s in resolved_base.split(".") if s] if resolved_base else []
+            if res_segs:
+                _add_module_suffixes(res_segs, imported_modules)
+                _add_dotted_slices(res_segs, dotted)
+
             for alias in node.names:
                 if alias.name == "*":
                     continue
@@ -370,6 +413,10 @@ def _extract_from_ast(tree: ast.AST) -> CodeReferences:
                     _add_dotted_slices(comb, dotted)
                 else:
                     imported_modules.add(sym)
+                if res_segs:
+                    res_comb = [*res_segs, sym]
+                    _add_module_suffixes(res_comb, imported_modules)
+                    _add_dotted_slices(res_comb, dotted)
             continue
 
         stack.extend(ast.iter_child_nodes(node))
@@ -632,13 +679,18 @@ def _extract_from_broken_source(text: str) -> CodeReferences:
     )
 
 
-def extract_code_references(text: str) -> CodeReferences:
+def extract_code_references(
+    text: str,
+    *,
+    importer_mod: str = "",
+    is_package: bool = False,
+) -> CodeReferences:
     """Extract executable code symbol references while ignoring comments, docstrings, and prose strings."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return _extract_from_broken_source(text)
-    return _extract_from_ast(tree)
+    return _extract_from_ast(tree, importer_mod=importer_mod, is_package=is_package)
 
 
 def _helper_module_aliases(rel_posix: str) -> tuple[str, ...]:
@@ -761,39 +813,174 @@ def _collect_assign_names(target: ast.AST) -> list[str]:
     return names
 
 
-def _scan_root_dirs(target_root: Path, test_globs: Sequence[str]) -> list[Path]:
-    """Return minimal subdirectories to scan for ``test_globs`` plus ``tests/`` helpers."""
-    top_dirs: set[str] = set()
-    for pat in test_globs:
+def _source_root_prefixes(target_root: Path, cfg: MergeGateConfig) -> tuple[str, ...]:
+    """Return non-package container directories (e.g. ``src/``) stripped from module names."""
+    prefixes: list[str] = []
+    candidates: list[str] = ["src", *cfg.pythonpaths]
+    for pat in cfg.source_globs:
         norm = normalize_posix_rel(pat)
         first = norm.split("/", 1)[0]
-        if not first or any(ch in first for ch in ("*", "?", "[")):
-            return [target_root]
-        top_dirs.add(first)
-    top_dirs.add("tests")
-    roots: list[Path] = []
-    for name in sorted(top_dirs):
-        candidate = target_root / name
-        if candidate.is_dir():
-            roots.append(candidate)
-    return roots
+        if first and not any(ch in first for ch in ("*", "?", "[")):
+            candidates.append(first)
+    for cand in dict.fromkeys(candidates):
+        cand_norm = normalize_posix_rel(cand).strip("/")
+        if not cand_norm:
+            continue
+        cand_dir = target_root / cand_norm
+        if cand_dir.is_dir() and not (cand_dir / "__init__.py").is_file():
+            prefixes.append(cand_norm + "/")
+    prefixes.sort(key=len, reverse=True)
+    return tuple(prefixes)
 
 
-def _walk_python_files(target_root: Path, test_globs: Sequence[str]) -> list[tuple[str, str]]:
-    """Walk test/helper roots once and return sorted ``(rel_posix, abs_path)`` pairs."""
+def _rel_to_module_info(rel_posix: str, root_prefixes: Sequence[str]) -> tuple[str, bool]:
+    """Map a POSIX relative ``.py`` path to ``(dotted_module_name, is_package)``."""
+    norm = normalize_posix_rel(rel_posix)
+    if not norm.endswith(".py"):
+        return "", False
+    stripped = norm
+    for pref in root_prefixes:
+        if stripped.startswith(pref):
+            stripped = stripped[len(pref) :]
+            break
+    no_ext = stripped[:-3]
+    parts = [p for p in no_ext.split("/") if p]
+    if not parts:
+        return "", False
+    if parts[-1] == "__init__":
+        pkg_parts = parts[:-1]
+        return (".".join(pkg_parts), True) if pkg_parts else ("", True)
+    return ".".join(parts), False
+
+
+def _extract_source_imports(
+    tree: ast.AST,
+    importer_mod: str,
+    is_package: bool,
+    known_modules: frozenset[str],
+) -> set[str]:
+    """Extract imported source module targets from ``tree`` (absolute, relative, and re-exports)."""
+    deps: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                target = alias.name.strip()
+                if target and target != importer_mod:
+                    deps.add(target)
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_import_from_base(importer_mod, is_package, node.module, node.level)
+            for alias in node.names:
+                if alias.name == "*":
+                    if base and base != importer_mod:
+                        deps.add(base)
+                    continue
+                cand = f"{base}.{alias.name}" if base else alias.name
+                if cand in known_modules:
+                    if cand != importer_mod:
+                        deps.add(cand)
+                else:
+                    if cand and cand != importer_mod:
+                        deps.add(cand)
+                    if base and base != importer_mod:
+                        deps.add(base)
+    return deps
+
+
+def _extract_module_defined_symbols(tree: ast.AST, module_stem: str | None) -> frozenset[str]:
+    """Extract structural symbol names defined by a source module for transitive resolution."""
+    if not isinstance(tree, ast.Module):
+        return frozenset()
+    syms: set[str] = set()
+
+    def _is_dunder_name(name: str) -> bool:
+        return name.startswith("__") and name.endswith("__")
+
+    def _walk_stmts(stmts: Sequence[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if len(stmt.name) >= 4 and not _is_dunder_name(stmt.name):
+                    syms.add(stmt.name)
+            elif isinstance(stmt, ast.ClassDef):
+                if len(stmt.name) >= 4:
+                    syms.add(stmt.name)
+                for cstmt in stmt.body:
+                    if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_dunder_name(
+                        cstmt.name
+                    ):
+                        syms.add(f"{stmt.name}.{cstmt.name}")
+                        if len(cstmt.name) >= 4:
+                            syms.add(cstmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for name in _collect_assign_names(target):
+                        if _is_dunder_name(name):
+                            continue
+                        if len(name) >= 4:
+                            syms.add(name)
+                            if module_stem:
+                                syms.add(f"{module_stem}.{name}")
+                        elif module_stem and any(ch.isalpha() for ch in name) and name == name.upper():
+                            syms.add(f"{module_stem}.{name}")
+            elif isinstance(stmt, ast.AnnAssign):
+                for name in _collect_assign_names(stmt.target):
+                    if _is_dunder_name(name):
+                        continue
+                    if len(name) >= 4:
+                        syms.add(name)
+                        if module_stem:
+                            syms.add(f"{module_stem}.{name}")
+                    elif module_stem and any(ch.isalpha() for ch in name) and name == name.upper():
+                        syms.add(f"{module_stem}.{name}")
+            elif isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.stmt):
+                        _walk_stmts([child])
+                    elif isinstance(child, ast.ExceptHandler):
+                        _walk_stmts(child.body)
+
+    _walk_stmts(tree.body)
+    return frozenset(syms)
+
+
+def _walk_all_python_files(target_root: Path) -> list[tuple[str, str]]:
+    """Walk ``target_root`` once and return sorted ``(rel_posix, abs_path)`` pairs for ``.py`` files."""
     found: list[tuple[str, str]] = []
     root_str = str(target_root)
     sep = os.sep
-    for scan_root in _scan_root_dirs(target_root, test_globs):
-        for dirpath, dirnames, filenames in os.walk(str(scan_root)):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_WALK_DIRS and not d.endswith(".egg-info")]
-            rel_dir = os.path.relpath(dirpath, root_str)
-            prefix = "" if rel_dir == "." else rel_dir.replace("\\", "/") + "/"
-            for fname in filenames:
-                if fname.endswith(".py"):
-                    found.append((prefix + fname, dirpath + sep + fname))
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_WALK_DIRS and not d.endswith(".egg-info")]
+        rel_dir = os.path.relpath(dirpath, root_str)
+        prefix = "" if rel_dir == "." else rel_dir.replace("\\", "/") + "/"
+        for fname in filenames:
+            if fname.endswith(".py"):
+                found.append((prefix + fname, dirpath + sep + fname))
     found.sort(key=lambda item: item[0])
     return found
+
+
+def _is_helper_candidate(rel: str, test_dir_prefixes: Sequence[str]) -> bool:
+    """Return True when a non-test ``.py`` file belongs to a test helper or ``conftest.py`` tree."""
+    if PurePosixPath(rel).name == "conftest.py":
+        return True
+    if rel.startswith("tests/") or "/tests/" in rel:
+        return True
+    return any(rel.startswith(pref) for pref in test_dir_prefixes)
+
+
+def _test_dir_prefixes(test_globs: Sequence[str]) -> tuple[str, ...]:
+    """Extract literal leading test directories from ``test_globs`` for helper discovery."""
+    prefixes: list[str] = []
+    for pat in test_globs:
+        norm = normalize_posix_rel(pat)
+        parts = norm.split("/")
+        lit: list[str] = []
+        for seg in parts[:-1]:
+            if any(ch in seg for ch in ("*", "?", "[")):
+                break
+            lit.append(seg)
+        if lit:
+            prefixes.append("/".join(lit) + "/")
+    return tuple(dict.fromkeys(prefixes))
 
 
 def _read_utf8_file(item: tuple[str, str]) -> tuple[str, str]:
@@ -812,7 +999,7 @@ def _read_files_ordered(items: Sequence[tuple[str, str]]) -> list[tuple[str, str
 
 
 class SelectorIndex:
-    """Single-pass AST code-reference & 1-hop helper graph index over a repository's test suite."""
+    """Single-pass AST code-reference, 1-hop helper, and transitive source import graph index."""
 
     def __init__(
         self,
@@ -827,6 +1014,10 @@ class SelectorIndex:
         helper_dotted_targets: dict[str, set[_HelperTarget]],
         helper_files: tuple[str, ...],
         broken_helpers: tuple[str, ...],
+        helper_module_targets: dict[str, set[_HelperTarget]] | None = None,
+        reverse_import_graph: dict[str, set[str]] | None = None,
+        module_defined_symbols: dict[str, frozenset[str]] | None = None,
+        source_root_prefixes: tuple[str, ...] = (),
     ) -> None:
         self.test_files = test_files
         self.ident_to_tests = ident_to_tests
@@ -836,21 +1027,33 @@ class SelectorIndex:
         self.helper_ident_targets = helper_ident_targets
         self.helper_short_call_targets = helper_short_call_targets
         self.helper_dotted_targets = helper_dotted_targets
+        self.helper_module_targets = helper_module_targets if helper_module_targets is not None else {}
         self.helper_files = helper_files
         self.broken_helpers = broken_helpers
+        self.reverse_import_graph = reverse_import_graph if reverse_import_graph is not None else {}
+        self.module_defined_symbols = (
+            module_defined_symbols if module_defined_symbols is not None else {}
+        )
+        self.source_root_prefixes = source_root_prefixes
 
     @classmethod
     def build(cls, target_root: Path, cfg: MergeGateConfig) -> SelectorIndex:
-        """Scan all test and helper files under ``target_root`` in a single pass."""
-        all_py = _walk_python_files(target_root, cfg.test_globs)
+        """Scan test, helper, and source files under ``target_root`` in a single pass."""
+        all_py = _walk_all_python_files(target_root)
         compiled_test_globs = tuple(compile_glob(pat) for pat in cfg.test_globs)
+        root_prefixes = _source_root_prefixes(target_root, cfg)
+        helper_prefixes = _test_dir_prefixes(cfg.test_globs)
+
         test_files_list: list[tuple[str, str]] = []
         helper_files_list: list[tuple[str, str]] = []
+        source_files_list: list[tuple[str, str]] = []
 
         for rel, abs_path in all_py:
             if any(pat.match(rel) is not None for pat in compiled_test_globs):
                 test_files_list.append((rel, abs_path))
-            elif rel.startswith("tests/"):
+            elif is_source_file(rel, cfg, target_root):
+                source_files_list.append((rel, abs_path))
+            elif _is_helper_candidate(rel, helper_prefixes):
                 helper_files_list.append((rel, abs_path))
 
         ident_to_tests: dict[str, set[str]] = defaultdict(set)
@@ -859,7 +1062,8 @@ class SelectorIndex:
         module_import_to_tests: dict[str, set[str]] = defaultdict(set)
 
         for rel, text in _read_files_ordered(test_files_list):
-            refs = extract_code_references(text)
+            t_mod, t_is_pkg = _rel_to_module_info(rel, root_prefixes)
+            refs = extract_code_references(text, importer_mod=t_mod, is_package=t_is_pkg)
             for tok in refs.idents:
                 ident_to_tests[tok].add(rel)
             for short_tok in refs.short_calls:
@@ -872,12 +1076,12 @@ class SelectorIndex:
         helper_ident_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
         helper_short_call_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
         helper_dotted_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
+        helper_module_targets: dict[str, set[_HelperTarget]] = defaultdict(set)
         broken_helpers: list[str] = []
 
-        for rel, abs_path in helper_files_list:
-            with open(abs_path, "rb") as handle:
-                text = handle.read().decode("utf-8", "replace")
+        for rel, text in _read_files_ordered(helper_files_list):
             aliases = _helper_module_aliases(rel)
+            h_mod, h_is_pkg = _rel_to_module_info(rel, root_prefixes)
             try:
                 tree = ast.parse(text)
             except (SyntaxError, ValueError):
@@ -905,7 +1109,7 @@ class SelectorIndex:
                 else:
                     targets.append(_HelperTarget(helper_sym=None, helper_mods=aliases))
 
-                refs = _extract_from_ast(stmt)
+                refs = _extract_from_ast(stmt, importer_mod=h_mod, is_package=h_is_pkg)
                 for target in targets:
                     for tok in refs.idents:
                         helper_ident_targets[tok].add(target)
@@ -913,6 +1117,36 @@ class SelectorIndex:
                         helper_short_call_targets[short_tok].add(target)
                     for pair in refs.dotted:
                         helper_dotted_targets[pair].add(target)
+                    for mod in refs.imported_modules:
+                        helper_module_targets[mod].add(target)
+
+        # Build reverse source-to-source module import graph and per-module defined symbol map
+        source_mod_info: dict[str, tuple[str, bool]] = {}
+        known_modules_set: set[str] = set()
+        for rel, _ in source_files_list:
+            mod_name, is_pkg = _rel_to_module_info(rel, root_prefixes)
+            if mod_name:
+                source_mod_info[rel] = (mod_name, is_pkg)
+                known_modules_set.add(mod_name)
+        known_modules = frozenset(known_modules_set)
+
+        reverse_import_graph: dict[str, set[str]] = defaultdict(set)
+        module_defined_symbols: dict[str, frozenset[str]] = {}
+        for rel, text in _read_files_ordered(source_files_list):
+            info = source_mod_info.get(rel)
+            if info is None:
+                continue
+            mod_name, is_pkg = info
+            try:
+                src_tree = ast.parse(text)
+            except (SyntaxError, ValueError):
+                continue
+            for imported_mod in _extract_source_imports(src_tree, mod_name, is_pkg, known_modules):
+                reverse_import_graph[imported_mod].add(mod_name)
+            module_defined_symbols[mod_name] = _extract_module_defined_symbols(
+                src_tree,
+                module_stem_for_path(rel),
+            )
 
         return cls(
             test_files=tuple(rel for rel, _ in test_files_list),
@@ -923,8 +1157,12 @@ class SelectorIndex:
             helper_ident_targets=dict(helper_ident_targets),
             helper_short_call_targets=dict(helper_short_call_targets),
             helper_dotted_targets=dict(helper_dotted_targets),
+            helper_module_targets=dict(helper_module_targets),
             helper_files=tuple(rel for rel, _ in helper_files_list),
             broken_helpers=tuple(broken_helpers),
+            reverse_import_graph=dict(reverse_import_graph),
+            module_defined_symbols=module_defined_symbols,
+            source_root_prefixes=root_prefixes,
         )
 
     def _direct_tests_for_symbol(self, sym: str) -> set[str]:
@@ -951,6 +1189,36 @@ class SelectorIndex:
                 matched.update(self.module_import_to_tests.get(h_mod, ()))
         return matched
 
+    def transitive_dependents(self, start_mod: str) -> tuple[str, ...]:
+        """BFS over ``reverse_import_graph`` to return all transitively dependent source modules."""
+        if not start_mod:
+            return ()
+        visited: set[str] = {start_mod}
+        queue: deque[str] = deque([start_mod])
+        dependents: list[str] = []
+        while queue:
+            curr = queue.popleft()
+            for nxt in sorted(self.reverse_import_graph.get(curr, ())):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    dependents.append(nxt)
+                    queue.append(nxt)
+        return tuple(dependents)
+
+    def resolve_module(self, mod_name: str) -> set[str]:
+        """Return all test files referencing ``mod_name`` or its defined symbols (directly or via 1-hop helpers)."""
+        if not mod_name:
+            return set()
+        matched = set(self.module_import_to_tests.get(mod_name, ()))
+        for target in self.helper_module_targets.get(mod_name, ()):
+            if target.helper_sym is not None:
+                matched.update(self._direct_tests_for_symbol(target.helper_sym))
+            for h_mod in target.helper_mods:
+                matched.update(self.module_import_to_tests.get(h_mod, ()))
+        for sym in self.module_defined_symbols.get(mod_name, ()):
+            matched.update(self.resolve_symbol(sym))
+        return matched
+
 
 def select_tests_for_changes(
     target_root: Path,
@@ -968,6 +1236,7 @@ def select_tests_for_changes(
     changed_files_sorted = tuple(sorted(normalize_posix_rel(p) for p in file_diffs))
     all_changed_symbols: set[str] = set()
     full_suite = bool(idx.broken_helpers)
+    has_semantic_source_changes = False
 
     missing_always_run: list[str] = []
     for rel in cfg.always_run:
@@ -979,6 +1248,7 @@ def select_tests_for_changes(
             full_suite = True
 
     helper_set = set(idx.helper_files)
+    root_prefixes = idx.source_root_prefixes or _source_root_prefixes(target_root, cfg)
 
     for raw_path, (old_src, new_src) in sorted(file_diffs.items()):
         rel = normalize_posix_rel(raw_path)
@@ -988,13 +1258,25 @@ def select_tests_for_changes(
             all_changed_symbols.add("*")
             continue
 
+        if PurePosixPath(rel).name == "conftest.py":
+            parent_dir = PurePosixPath(rel).parent.as_posix()
+            if parent_dir in ("", "."):
+                full_suite = True
+                all_changed_symbols.add("*")
+            else:
+                prefix = parent_dir + "/"
+                for test_file in idx.test_files:
+                    if test_file.startswith(prefix):
+                        reasons_map[test_file].add(f"conftest:{rel}")
+            continue
+
         if matches_any_glob(rel, cfg.test_globs):
             contained_test = resolve_contained_path(target_root, rel)
             if new_src is not None and contained_test is not None and contained_test[1].is_file():
                 reasons_map[contained_test[0]].add("test_modified")
             continue
 
-        if rel in helper_set or (rel.startswith("tests/") and rel.endswith(".py")):
+        if rel in helper_set or ((rel.startswith("tests/") or "/tests/" in rel) and rel.endswith(".py")):
             syms = changed_symbols(old_src, new_src, file_path=rel)
             all_changed_symbols.update(syms)
             if "*" in syms:
@@ -1011,13 +1293,33 @@ def select_tests_for_changes(
 
         if is_source_file(rel, cfg, target_root):
             syms = changed_symbols(old_src, new_src, file_path=rel)
-            all_changed_symbols.update(syms)
-            if "*" in syms:
-                full_suite = True
-            else:
-                for sym in syms:
-                    for test_file in idx.resolve_symbol(sym):
-                        reasons_map[test_file].add(sym)
+            semantic_change = bool(syms) or has_semantic_ast_change(old_src, new_src)
+            if semantic_change:
+                has_semantic_source_changes = True
+                all_changed_symbols.update(syms)
+                if "*" in syms:
+                    full_suite = True
+                else:
+                    for sym in syms:
+                        for test_file in idx.resolve_symbol(sym):
+                            reasons_map[test_file].add(sym)
+                    src_mod, _ = _rel_to_module_info(rel, root_prefixes)
+                    if src_mod:
+                        for dep_mod in idx.transitive_dependents(src_mod):
+                            for test_file in idx.resolve_module(dep_mod):
+                                reasons_map[test_file].add(f"transitive:{dep_mod}")
+                        if not syms:
+                            for test_file in idx.resolve_module(src_mod):
+                                reasons_map[test_file].add(f"module:{src_mod}")
+
+    if has_semantic_source_changes and not full_suite:
+        has_existing_selection = any(
+            (contained_tf := resolve_contained_path(target_root, tf)) is not None
+            and contained_tf[1].is_file()
+            for tf in reasons_map
+        )
+        if not has_existing_selection:
+            full_suite = True
 
     if full_suite:
         all_changed_symbols.add("*")
@@ -1037,6 +1339,7 @@ def select_tests_for_changes(
         changed_symbols=tuple(sorted(all_changed_symbols)),
         full_suite_triggered=full_suite,
         missing_always_run=tuple(missing_always_run),
+        has_semantic_source_changes=has_semantic_source_changes,
     )
 
 

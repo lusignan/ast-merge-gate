@@ -57,6 +57,7 @@ _EXPECTED_FILES: frozenset[str] = frozenset({
     "assets/logo.svg",
     "assets/opengraph.svg",
     "benchmarks/bench_merge_gate.py",
+    "benchmarks/bench_selection_recall.py",
     "docs/ARCHITECTURE.md",
     "examples/merge-gate.example.json",
     "hooks/merge_gate_hook.py",
@@ -77,6 +78,7 @@ _EXPECTED_FILES: frozenset[str] = frozenset({
     "tests/test_cli_and_hook_guard.py",
     "tests/test_ephemeral_worktree_merge.py",
     "tests/test_repo_hygiene.py",
+    "tests/test_selection_recall_benchmark.py",
 })
 
 _SKIP_DIRS: frozenset[str] = frozenset({
@@ -125,7 +127,7 @@ class TestRepoHygiene(unittest.TestCase):
         extra = sorted(actual - _EXPECTED_FILES)
         self.assertEqual(missing, [], f"Missing expected files: {missing}")
         self.assertEqual(extra, [], f"Unexpected extra files: {extra}")
-        self.assertEqual(len(actual), 31)
+        self.assertEqual(len(actual), 33)
 
     def test_zero_forbidden_domain_tokens_paths_and_emdashes(self) -> None:
         domain_tokens = tuple(_hex_decode(h) for h in _FORBIDDEN_DOMAIN_HEX)

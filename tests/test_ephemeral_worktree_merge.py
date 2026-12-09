@@ -848,6 +848,279 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
             self.assertIsNone(check_loc_delta_budget(repo, head_sha, ["src/demo/calc.py"], 0))
             self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
 
+    def test_transitive_import_regression_and_expanded_exploit_gate_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Build transitive chain: src/demo/a.py -> src/demo/b.py -> tests/test_b.py
+            (repo / "src" / "demo" / "a.py").write_text(
+                "def compute_a(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "demo" / "b.py").write_text(
+                "from .a import compute_a\n"
+                "def compute_b(x: int) -> int:\n    return compute_a(x) * 2\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_b.py").write_text(
+                "import unittest\n"
+                "from demo.b import compute_b\n\n"
+                "TOL_DELTA = 1e-6\n\n"
+                "class TestB(unittest.TestCase):\n"
+                "    def test_b_chain(self) -> None:\n"
+                "        self.assertEqual(compute_b(3), 8)\n"
+                "        self.assertAlmostEqual(float(compute_b(3)), 8.0, places=6)\n"
+                "        self.assertAlmostEqual(float(compute_b(3)), 8.0, delta=TOL_DELTA)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/a.py", "src/demo/b.py", "tests/test_b.py", check=True)
+            run_git(repo, "commit", "-m", "add transitive source chain", check=True)
+
+            # 1. Breaking edit to src/demo/a.py MUST select tests/test_b.py transitively and FAIL
+            run_git(repo, "checkout", "-b", "feat-break-a", check=True)
+            (repo / "src" / "demo" / "a.py").write_text(
+                "def compute_a(x: int) -> int:\n    return x + 99\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/a.py", check=True)
+            run_git(repo, "commit", "-m", "break compute_a", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_trans = run_gate(cwd=repo, branch="feat-break-a", force_unittest=True)
+            self.assertEqual(rep_trans.exit_code, 1)
+            self.assertEqual(rep_trans.status, "FAIL")
+            assert rep_trans.plan is not None
+            self.assertEqual(rep_trans.plan.selected, ("tests/test_b.py",))
+            self.assertIsNone(rep_trans.receipt_written)
+
+            # 2. Fake-green bypass attempts on test_b.py / test_other.py MUST ALL FAIL closed
+            b_base = (repo / "tests" / "test_b.py").read_text(encoding="utf-8")
+            exploit_branches: list[tuple[str, str, str]] = [
+                (
+                    "feat-exp-drop-assert",
+                    b_base.replace("        self.assertEqual(compute_b(3), 8)\n", ""),
+                    "[reduced-assertions]",
+                ),
+                (
+                    "feat-exp-truthy",
+                    b_base + "\n    def test_fake(self) -> None:\n        assert True\n",
+                    "[constant-truthy-assert]",
+                ),
+                (
+                    "feat-exp-gutted",
+                    b_base.replace(
+                        "        self.assertEqual(compute_b(3), 8)\n"
+                        "        self.assertAlmostEqual(float(compute_b(3)), 8.0, places=6)\n"
+                        "        self.assertAlmostEqual(float(compute_b(3)), 8.0, delta=TOL_DELTA)\n",
+                        "        pass\n",
+                    ),
+                    "[gutted-test]",
+                ),
+                (
+                    "feat-exp-early-return",
+                    b_base.replace(
+                        "        self.assertEqual(compute_b(3), 8)\n",
+                        "        return\n        self.assertEqual(compute_b(3), 8)\n",
+                    ),
+                    "[early-return]",
+                ),
+                (
+                    "feat-exp-swallow",
+                    b_base.replace(
+                        "        self.assertEqual(compute_b(3), 8)\n",
+                        "        try:\n            self.assertEqual(compute_b(3), 999)\n"
+                        "        except AssertionError:\n            pass\n",
+                    ),
+                    "[swallowed-exception]",
+                ),
+                (
+                    "feat-exp-places-tol",
+                    b_base.replace("places=6", "places=1").replace("TOL_DELTA = 1e-6", "TOL_DELTA = 1.0"),
+                    "[relaxed-tolerance]",
+                ),
+                (
+                    "feat-exp-rename-test",
+                    b_base.replace("def test_b_chain", "def _test_b_chain"),
+                    "[renamed-test]",
+                ),
+            ]
+            for br_name, new_content, expected_tag in exploit_branches:
+                run_git(repo, "checkout", "-b", br_name, check=True)
+                (repo / "tests" / "test_b.py").write_text(new_content, encoding="utf-8")
+                run_git(repo, "add", "tests/test_b.py", check=True)
+                run_git(repo, "commit", "-m", f"tamper {br_name}", check=True)
+                run_git(repo, "checkout", "main", check=True)
+
+                rep_exp = run_gate(cwd=repo, branch=br_name, force_unittest=True)
+                self.assertEqual(rep_exp.exit_code, 1, msg=f"{br_name} unexpectedly passed: {rep_exp}")
+                self.assertIsNone(rep_exp.receipt_written)
+                self.assertTrue(
+                    any(expected_tag in e for e in rep_exp.test_exploits),
+                    msg=f"{br_name} missing {expected_tag}: {rep_exp.test_exploits}",
+                )
+
+            # 3. Deleted test file branch MUST FAIL closed with [deleted-test-file]
+            run_git(repo, "checkout", "-b", "feat-exp-del-file", check=True)
+            run_git(repo, "rm", "tests/test_other.py", check=True)
+            run_git(repo, "commit", "-m", "delete test_other.py", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_del = run_gate(cwd=repo, branch="feat-exp-del-file", force_unittest=True)
+            self.assertEqual(rep_del.exit_code, 1)
+            self.assertIsNone(rep_del.receipt_written)
+            self.assertTrue(
+                any("[deleted-test-file]" in e for e in rep_del.test_exploits),
+                rep_del.test_exploits,
+            )
+
+            # 4. Legitimate branch adding a test and tightening tolerances MUST PASS with receipt
+            run_git(repo, "checkout", "-b", "feat-legit-tight", check=True)
+            (repo / "tests" / "test_b.py").write_text(
+                b_base.replace("places=6", "places=7").replace("TOL_DELTA = 1e-6", "TOL_DELTA = 1e-8")
+                + "\n    def test_b_extra(self) -> None:\n        self.assertEqual(compute_b(4), 10)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "tests/test_b.py", check=True)
+            run_git(repo, "commit", "-m", "tighten tolerance and add test", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            rep_ok = run_gate(cwd=repo, branch="feat-legit-tight", force_unittest=True)
+            self.assertEqual(rep_ok.exit_code, 0, msg=f"Legit edit failed: {rep_ok}")
+            self.assertEqual(rep_ok.test_exploits, ())
+            self.assertIsNotNone(rep_ok.receipt_written)
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+    def test_all_skipped_selection_on_semantic_source_change_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            _init_sample_repo(repo)
+
+            # Add a dedicated module whose sole test file is already skipped on HEAD
+            (repo / "src" / "demo" / "dormant.py").write_text(
+                "def dormant_calc(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_dormant.py").write_text(
+                "import unittest\n"
+                "from demo.dormant import dormant_calc\n\n"
+                "class TestDormant(unittest.TestCase):\n"
+                "    @unittest.skip('pre-existing skip on HEAD')\n"
+                "    def test_dormant_skipped(self) -> None:\n"
+                "        self.assertEqual(dormant_calc(2), 3)\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/dormant.py", "tests/test_dormant.py", check=True)
+            run_git(repo, "commit", "-m", "add dormant module with baseline-skipped test", check=True)
+
+            # Branch makes a semantic change to dormant.py -> selects only tests/test_dormant.py (all skipped)
+            run_git(repo, "checkout", "-b", "feat-dormant-edit", check=True)
+            (repo / "src" / "demo" / "dormant.py").write_text(
+                "def dormant_calc(x: int) -> int:\n    return x + 42\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/demo/dormant.py", check=True)
+            run_git(repo, "commit", "-m", "semantic edit to dormant_calc", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            # 1. Ephemeral worktree mode MUST FAIL closed under both pytest and unittest
+            for force_u in (False, True):
+                rep = run_gate(cwd=repo, branch="feat-dormant-edit", force_unittest=force_u)
+                self.assertEqual(rep.exit_code, 1, msg=f"force_unittest={force_u} report={rep}")
+                self.assertEqual(rep.status, "FAIL")
+                self.assertIsNone(rep.receipt_written)
+                assert rep.plan is not None
+                self.assertEqual(rep.plan.selected, ("tests/test_dormant.py",))
+                self.assertEqual(len(rep.results), 1)
+                self.assertEqual(rep.results[0].passed, ())
+                self.assertEqual(rep.results[0].failed, ())
+                self.assertEqual(len(rep.results[0].skipped), 1)
+                self.assertTrue(
+                    any("ZERO TESTS EXECUTED:" in f for f in rep.failures),
+                    msg=f"force_unittest={force_u} failures={rep.failures}",
+                )
+
+            # 2. --since HEAD mode MUST ALSO FAIL closed when all selected tests are skipped
+            (repo / "src" / "demo" / "dormant.py").write_text(
+                "def dormant_calc(x: int) -> int:\n    return x + 99\n",
+                encoding="utf-8",
+            )
+            try:
+                rep_since = run_gate(cwd=repo, since_rev="HEAD", force_unittest=True)
+                self.assertEqual(rep_since.exit_code, 1)
+                self.assertEqual(rep_since.status, "FAIL")
+                self.assertIsNone(rep_since.receipt_written)
+                self.assertTrue(any("ZERO TESTS EXECUTED:" in f for f in rep_since.failures))
+            finally:
+                run_git(repo, "checkout", "--", "src/demo/dormant.py", check=True)
+
+            # 3. --in-place mode MUST ALSO FAIL closed on an all-skipped selection
+            run_git(repo, "merge", "--no-ff", "--no-commit", "feat-dormant-edit", check=True)
+            try:
+                rep_ip = run_gate(cwd=repo, branch="feat-dormant-edit", in_place=True, force_unittest=True)
+                self.assertEqual(rep_ip.exit_code, 1)
+                self.assertEqual(rep_ip.status, "FAIL")
+                self.assertIsNone(rep_ip.receipt_written)
+                self.assertTrue(any("ZERO TESTS EXECUTED:" in f for f in rep_ip.failures))
+            finally:
+                run_git(repo, "merge", "--abort", check=False)
+
+            # 4. End-to-end verification that new integrity checks block fake-green merges
+            calc_test_base = (repo / "tests" / "test_calc.py").read_text(encoding="utf-8")
+            e2e_vectors: list[tuple[str, str, str]] = [
+                (
+                    "feat-vec-print-swallow",
+                    calc_test_base.replace(
+                        "        self.assertEqual(compute_total(5), 6)\n",
+                        "        try:\n            self.assertEqual(compute_total(5), 999)\n"
+                        "        except AssertionError as e:\n            print(e)\n",
+                    ),
+                    "[swallowed-exception]",
+                ),
+                (
+                    "feat-vec-suppress",
+                    "import contextlib\n"
+                    + calc_test_base.replace(
+                        "        self.assertEqual(compute_total(5), 6)\n",
+                        "        with contextlib.suppress(AssertionError):\n"
+                        "            self.assertEqual(compute_total(5), 999)\n",
+                    ),
+                    "[swallowed-exception]",
+                ),
+                (
+                    "feat-vec-dead-branch",
+                    calc_test_base.replace(
+                        "        self.assertEqual(compute_total(5), 6)\n",
+                        "        if False:\n            self.assertEqual(compute_total(5), 999)\n",
+                    ),
+                    "[dead-branch-assert]",
+                ),
+                (
+                    "feat-vec-reflexive",
+                    calc_test_base + "\n    def test_reflexive(self) -> None:\n"
+                    "        x = compute_total(1)\n        assert x == x\n",
+                    "[reflexive-tautology]",
+                ),
+            ]
+            for br_name, content, expected_tag in e2e_vectors:
+                run_git(repo, "checkout", "-b", br_name, check=True)
+                (repo / "tests" / "test_calc.py").write_text(content, encoding="utf-8")
+                run_git(repo, "add", "tests/test_calc.py", check=True)
+                run_git(repo, "commit", "-m", f"add {br_name}", check=True)
+                run_git(repo, "checkout", "main", check=True)
+
+                rep_vec = run_gate(cwd=repo, branch=br_name, force_unittest=True)
+                self.assertEqual(rep_vec.exit_code, 1, msg=f"{br_name} unexpectedly passed: {rep_vec}")
+                self.assertIsNone(rep_vec.receipt_written)
+                self.assertTrue(
+                    any(expected_tag in e for e in rep_vec.test_exploits),
+                    msg=f"{br_name} missing {expected_tag}: {rep_vec.test_exploits}",
+                )
+
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
 
 if __name__ == "__main__":
     unittest.main()

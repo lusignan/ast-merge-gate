@@ -66,6 +66,12 @@ jobs:
         run: |
           python benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0
 
+      - name: Run 100-commit selection and exploit recall benchmark
+        env:
+          PYTHONPATH: src
+        run: |
+          python benchmarks/bench_selection_recall.py --assert-recall 1.0 --assert-exploit-recall 1.0 --assert-min-reduction 0.80
+
   typecheck:
     name: Lint & Strict Type Check (ruff + mypy)
     runs-on: ubuntu-latest
@@ -89,4 +95,4 @@ jobs:
 
       - name: Run mypy --strict
         run: |
-          mypy --strict src
+          mypy --strict src benchmarks

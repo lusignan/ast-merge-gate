@@ -36,6 +36,9 @@ if TYPE_CHECKING:
         extract_units as extract_units,
     )
     from .ast_diff import (
+        has_semantic_ast_change as has_semantic_ast_change,
+    )
+    from .ast_diff import (
         module_stem_for_path as module_stem_for_path,
     )
     from .cli import (
@@ -199,6 +202,7 @@ _EXPORTS: dict[str, str] = {
     "check_loc_delta_budget": "ast_diff",
     "detect_test_integrity_exploits": "ast_diff",
     "extract_units": "ast_diff",
+    "has_semantic_ast_change": "ast_diff",
     "module_stem_for_path": "ast_diff",
     "main": "cli",
     "run_gate": "cli",
@@ -291,6 +295,7 @@ __all__ = [
     "extract_units",
     "format_hook_response",
     "has_pytest",
+    "has_semantic_ast_change",
     "is_contained_relative_posix",
     "is_source_file",
     "link_ignored_paths",

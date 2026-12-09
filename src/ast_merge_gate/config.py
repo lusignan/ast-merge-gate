@@ -1,6 +1,7 @@
 """Configuration schema, globstar compiler, and stdlib TOML/JSON loader for ast-merge-gate."""
 from __future__ import annotations
 
+import configparser
 import contextlib
 import functools
 import json
@@ -10,15 +11,22 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 DEFAULT_SOURCE_GLOBS: tuple[str, ...] = ("src/**/*.py",)
-DEFAULT_TEST_GLOBS: tuple[str, ...] = ("tests/**/test_*.py", "tests/**/*_test.py")
+DEFAULT_TEST_GLOBS: tuple[str, ...] = (
+    "**/tests/**/test_*.py",
+    "**/tests/**/*_test.py",
+    "**/test_*.py",
+    "**/*_test.py",
+)
+DEFAULT_PYTEST_PYTHON_FILES: tuple[str, ...] = ("test_*.py", "*_test.py")
 DEFAULT_FULL_SUITE_TRIGGER_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
     "conftest.py",
-    "tests/conftest.py",
 )
 DEFAULT_IGNORE_SYMLINK_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -35,7 +43,11 @@ DEFAULT_TEST_ENV: dict[str, str] = {
     "PYTHONHASHSEED": "0",
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
     "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
     "POLARS_MAX_THREADS": "1",
 }
 
@@ -70,6 +82,8 @@ class MergeGateConfig:
     ruled_failing: dict[str, RuledFailingEntry] = field(default_factory=dict)
     enforce_hook_before_merge: bool = False
     source_globs_explicit: bool = False
+    test_globs_explicit: bool = False
+    pythonpaths: tuple[str, ...] = ()
 
 
 def normalize_posix_rel(path_str: str) -> str:
@@ -182,9 +196,13 @@ def is_source_file(rel_posix: str, cfg: MergeGateConfig, repo_root: Path) -> boo
         return False
     if matches_any_glob(norm, cfg.test_globs):
         return False
+    if PurePosixPath(norm).name == "conftest.py":
+        return False
+    if norm.startswith("tests/") or "/tests/" in norm:
+        return False
     if cfg.source_globs_explicit or (repo_root / "src").is_dir():
         return matches_any_glob(norm, cfg.source_globs)
-    return not norm.startswith("tests/")
+    return True
 
 
 def _strip_toml_comment(line: str) -> str:
@@ -580,19 +598,26 @@ def parse_pyproject_toml_fallback(text: str) -> dict[str, Any]:
     return root
 
 
-def _load_pyproject_section(pyproject_path: Path) -> dict[str, Any]:
+def _parse_pyproject_data(pyproject_path: Path) -> dict[str, Any]:
     if not pyproject_path.is_file():
         return {}
-    text = pyproject_path.read_text(encoding="utf-8")
-    data: dict[str, Any]
+    try:
+        text = pyproject_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
     if sys.version_info >= (3, 11):
         import tomllib
 
-        parsed = tomllib.loads(text)
-        data = parsed if isinstance(parsed, dict) else {}
-    else:
-        data = parse_pyproject_toml_fallback(text)
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return parse_pyproject_toml_fallback(text)
 
+
+def _load_pyproject_section(pyproject_path: Path) -> dict[str, Any]:
+    data = _parse_pyproject_data(pyproject_path)
     tool = data.get("tool")
     if not isinstance(tool, dict):
         return {}
@@ -601,6 +626,138 @@ def _load_pyproject_section(pyproject_path: Path) -> dict[str, Any]:
         return section
     alt = tool.get("ast_merge_gate")
     return alt if isinstance(alt, dict) else {}
+
+
+def _coerce_pytest_tokens(raw: Any) -> tuple[str, ...]:
+    """Normalize a pytest INI/TOML list or whitespace-delimited string into tokens."""
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens.extend(tok for tok in raw.split() if tok.strip())
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                tokens.append(item.strip())
+    return tuple(dict.fromkeys(tokens))
+
+
+def _load_pytest_ini_options(repo_root: Path) -> dict[str, tuple[str, ...]]:
+    """Read pytest ``testpaths``, ``python_files``, and ``pythonpath`` with standard precedence.
+
+    Precedence matches pytest: ``pytest.ini`` > ``pyproject.toml`` (``[tool.pytest.ini_options]``)
+    > ``setup.cfg`` (``[tool:pytest]``).
+    """
+    ini_path = repo_root / "pytest.ini"
+    if ini_path.is_file():
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(ini_path, encoding="utf-8")
+        except (configparser.Error, OSError):
+            pass
+        else:
+            if parser.has_section("pytest"):
+                out: dict[str, tuple[str, ...]] = {}
+                for key in ("testpaths", "python_files", "pythonpath"):
+                    if parser.has_option("pytest", key):
+                        vals = _coerce_pytest_tokens(parser.get("pytest", key))
+                        if vals:
+                            out[key] = vals
+                return out
+
+    pyproject_data = _parse_pyproject_data(repo_root / "pyproject.toml")
+    tool = pyproject_data.get("tool")
+    if isinstance(tool, dict):
+        pytest_tbl = tool.get("pytest")
+        ini_opts: dict[str, Any] | None = None
+        if isinstance(pytest_tbl, dict):
+            nested = pytest_tbl.get("ini_options")
+            if isinstance(nested, dict):
+                ini_opts = nested
+            elif any(k in pytest_tbl for k in ("testpaths", "python_files", "pythonpath")):
+                ini_opts = pytest_tbl
+        if ini_opts is not None:
+            out = {}
+            for key in ("testpaths", "python_files", "pythonpath"):
+                if key in ini_opts:
+                    vals = _coerce_pytest_tokens(ini_opts[key])
+                    if vals:
+                        out[key] = vals
+            return out
+
+    setup_cfg_path = repo_root / "setup.cfg"
+    if setup_cfg_path.is_file():
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(setup_cfg_path, encoding="utf-8")
+        except (configparser.Error, OSError):
+            pass
+        else:
+            if parser.has_section("tool:pytest"):
+                out = {}
+                for key in ("testpaths", "python_files", "pythonpath"):
+                    if parser.has_option("tool:pytest", key):
+                        vals = _coerce_pytest_tokens(parser.get("tool:pytest", key))
+                        if vals:
+                            out[key] = vals
+                return out
+
+    return {}
+
+
+def _derive_pytest_test_globs(pytest_opts: Mapping[str, tuple[str, ...]]) -> tuple[str, ...] | None:
+    """Compile pytest ``testpaths`` and ``python_files`` into POSIX globstar test patterns."""
+    raw_testpaths = pytest_opts.get("testpaths", ())
+    raw_python_files = pytest_opts.get("python_files", ())
+    if not raw_testpaths and not raw_python_files:
+        return None
+
+    file_patterns: list[str] = []
+    for raw_pf in raw_python_files or DEFAULT_PYTEST_PYTHON_FILES:
+        pf = normalize_posix_rel(raw_pf)
+        if not pf or pf == ".." or pf.startswith(("/", "../")):
+            continue
+        file_patterns.append(pf)
+    if not file_patterns:
+        file_patterns = list(DEFAULT_PYTEST_PYTHON_FILES)
+
+    globs: list[str] = []
+    if raw_testpaths:
+        for raw_tp in raw_testpaths:
+            tp = normalize_posix_rel(raw_tp)
+            if tp == ".." or tp.startswith(("/", "../")):
+                continue
+            if tp.endswith(".py"):
+                globs.append(tp)
+                continue
+            for pf in file_patterns:
+                if not tp:
+                    globs.append(pf if "/" in pf else f"**/{pf}")
+                elif "/" in pf:
+                    globs.append(f"{tp}/{pf}")
+                else:
+                    globs.append(f"{tp}/**/{pf}")
+    else:
+        for pf in file_patterns:
+            globs.append(pf if "/" in pf else f"**/{pf}")
+
+    deduped = tuple(dict.fromkeys(globs))
+    return deduped if deduped else None
+
+
+def _overlay_pytest_layer(state: dict[str, Any], pytest_opts: Mapping[str, tuple[str, ...]]) -> None:
+    if not pytest_opts:
+        return
+    derived = _derive_pytest_test_globs(pytest_opts)
+    if derived is not None and not state["test_globs_explicit"]:
+        state["test_globs"] = derived
+    raw_pythonpath = pytest_opts.get("pythonpath", ())
+    if raw_pythonpath:
+        cleaned = tuple(
+            p
+            for p in (normalize_posix_rel(item) for item in raw_pythonpath)
+            if p and is_contained_relative_posix(p)
+        )
+        if cleaned:
+            state["pythonpaths"] = cleaned
 
 
 def _load_json_config(json_path: Path) -> dict[str, Any]:
@@ -654,6 +811,7 @@ def _overlay_layer(state: dict[str, Any], layer: Mapping[str, Any]) -> None:
         state["source_globs_explicit"] = True
     if "test_globs" in layer:
         state["test_globs"] = _as_str_tuple(layer["test_globs"], state["test_globs"])
+        state["test_globs_explicit"] = True
     if "full_suite_trigger_globs" in layer:
         state["full_suite_trigger_globs"] = _as_str_tuple(
             layer["full_suite_trigger_globs"],
@@ -738,9 +896,15 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         "ruled_failing": {},
         "enforce_hook_before_merge": False,
         "source_globs_explicit": False,
+        "test_globs_explicit": False,
+        "pythonpaths": (),
     }
 
     main_root = _resolve_main_repo_root(root)
+    if main_root is not None:
+        _overlay_pytest_layer(state, _load_pytest_ini_options(main_root))
+    _overlay_pytest_layer(state, _load_pytest_ini_options(root))
+
     if main_root is not None:
         _overlay_layer(state, _load_pyproject_section(main_root / "pyproject.toml"))
         _overlay_layer(state, _load_json_config(main_root / ".agents" / "merge-gate.json"))
@@ -767,4 +931,6 @@ def load_config(repo_root: Path) -> MergeGateConfig:
         ruled_failing=state["ruled_failing"],
         enforce_hook_before_merge=state["enforce_hook_before_merge"],
         source_globs_explicit=state["source_globs_explicit"],
+        test_globs_explicit=state["test_globs_explicit"],
+        pythonpaths=state["pythonpaths"],
     )

@@ -11,6 +11,7 @@ from pathlib import Path
 from .config import MergeGateConfig, load_config
 from .runner import (
     GateRunReport,
+    TestFileResult,
     available_ram_gb,
     check_active_drivers,
     execute_test_plan,
@@ -144,6 +145,30 @@ def _extract_integrity_violations(
     return exploits, loc_err
 
 
+def _enforce_zero_test_fail_closed(
+    plan: SelectionPlan,
+    results: Sequence[TestFileResult],
+    failures: list[str],
+) -> None:
+    """Fail closed if semantic AST source changes executed zero non-skipped tests, blocking any PASS receipt."""
+    if not plan.has_semantic_source_changes:
+        return
+    total_executed = sum(len(r.passed) + len(r.failed) for r in results)
+    total_skipped = sum(len(r.skipped) for r in results)
+    if (not results or total_executed == 0) and not any(
+        item.startswith("ZERO TESTS EXECUTED:") for item in failures
+    ):
+        if total_skipped > 0:
+            failures.append(
+                f"ZERO TESTS EXECUTED: semantic AST source changes detected but 0 non-skipped tests "
+                f"were executed ({total_skipped} skipped)"
+            )
+        else:
+            failures.append(
+                "ZERO TESTS EXECUTED: semantic AST source changes detected but 0 tests were executed"
+            )
+
+
 def run_gate(
     *,
     cwd: Path,
@@ -262,6 +287,7 @@ def run_gate(
             baseline_ref=since_sha,
             force_unittest=force_unittest,
         )
+        _enforce_zero_test_fail_closed(plan, results, failures)
         elapsed = time.monotonic() - t0
         if failures:
             test_exploits, loc_delta_violation = _extract_integrity_violations(failures)
@@ -368,6 +394,7 @@ def run_gate(
             baseline_ref="HEAD",
             force_unittest=force_unittest,
         )
+        _enforce_zero_test_fail_closed(plan, results, failures)
         elapsed = time.monotonic() - t0
         if failures:
             test_exploits, loc_delta_violation = _extract_integrity_violations(failures)
@@ -446,6 +473,7 @@ def run_gate(
                 baseline_ref="HEAD",
                 force_unittest=force_unittest,
             )
+            _enforce_zero_test_fail_closed(plan, results, failures)
     except MergeConflictError as exc:
         return GateRunReport(
             status="REFUSED",

@@ -1,7 +1,7 @@
 {
   "source_globs": ["src/**/*.py"],
-  "test_globs": ["tests/**/test_*.py", "tests/**/*_test.py"],
-  "full_suite_trigger_globs": ["pyproject.toml", "conftest.py", "tests/conftest.py"],
+  "test_globs": ["**/tests/**/test_*.py", "**/tests/**/*_test.py", "**/test_*.py", "**/*_test.py"],
+  "full_suite_trigger_globs": ["pyproject.toml", "pytest.ini", "setup.cfg", "conftest.py"],
   "always_run": [],
   "active_driver_patterns": [],
   "min_free_ram_gb": 2.0,
@@ -26,7 +26,11 @@
     "PYTHONHASHSEED": "0",
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
     "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
     "POLARS_MAX_THREADS": "1"
   },
   "receipt_path": ".agents/state/merge_gate_receipt.json",

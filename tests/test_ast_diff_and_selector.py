@@ -13,8 +13,10 @@ from ast_merge_gate.ast_diff import (
     check_loc_delta_budget,
     detect_test_integrity_exploits,
     extract_units,
+    has_semantic_ast_change,
 )
 from ast_merge_gate.config import (
+    DEFAULT_TEST_ENV,
     MergeGateConfig,
     compile_glob,
     is_contained_relative_posix,
@@ -25,6 +27,7 @@ from ast_merge_gate.config import (
     parse_pyproject_toml_fallback,
     resolve_contained_path,
 )
+from ast_merge_gate.runner import build_test_env
 from ast_merge_gate.selector import (
     CodeReferences,
     SelectorIndex,
@@ -204,6 +207,115 @@ expires_on = "2026-12-31"
                 self.assertEqual(cfg_overridden.max_parallel_files, 2)
             finally:
                 _git(main_repo, "worktree", "remove", "--force", str(linked_wt))
+
+    def test_default_threadpool_env_caps_and_build_test_env(self) -> None:
+        expected_caps = {
+            "PYTHONHASHSEED": "0",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "BLIS_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+            "POLARS_MAX_THREADS": "1",
+        }
+        for key, expected_val in expected_caps.items():
+            self.assertEqual(DEFAULT_TEST_ENV.get(key), expected_val)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            cfg = load_config(repo)
+            env = build_test_env(repo, cfg)
+            for key, expected_val in expected_caps.items():
+                self.assertEqual(cfg.test_env.get(key), expected_val)
+                self.assertEqual(env.get(key), expected_val)
+
+    def test_pytest_config_parsing_and_colocated_test_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Default colocated layout classification (no pytest config)
+            repo_default = base / "repo_default"
+            (repo_default / "src" / "pkg" / "tests").mkdir(parents=True)
+            cfg_default = load_config(repo_default)
+            self.assertFalse(is_source_file("src/pkg/tests/test_alpha.py", cfg_default, repo_default))
+            self.assertFalse(is_source_file("src/pkg/test_inline.py", cfg_default, repo_default))
+            self.assertFalse(is_source_file("src/pkg/inline_test.py", cfg_default, repo_default))
+            self.assertFalse(is_source_file("pkg/tests/test_alpha.py", cfg_default, repo_default))
+            self.assertFalse(is_source_file("pkg/conftest.py", cfg_default, repo_default))
+            self.assertTrue(is_source_file("src/pkg/alpha.py", cfg_default, repo_default))
+
+            # 2. pyproject.toml [tool.pytest.ini_options] testpaths + python_files
+            repo_pyproj = base / "repo_pyproj"
+            repo_pyproj.mkdir()
+            (repo_pyproj / "pyproject.toml").write_text(
+                "[tool.pytest.ini_options]\n"
+                'testpaths = ["pkg/tests", "integration"]\n'
+                'python_files = ["check_*.py", "test_*.py"]\n'
+                'pythonpath = ["src", "lib"]\n',
+                encoding="utf-8",
+            )
+            cfg_pyproj = load_config(repo_pyproj)
+            self.assertEqual(
+                cfg_pyproj.test_globs,
+                (
+                    "pkg/tests/**/check_*.py",
+                    "pkg/tests/**/test_*.py",
+                    "integration/**/check_*.py",
+                    "integration/**/test_*.py",
+                ),
+            )
+            self.assertEqual(cfg_pyproj.pythonpaths, ("src", "lib"))
+            self.assertFalse(is_source_file("pkg/tests/check_billing.py", cfg_pyproj, repo_pyproj))
+            self.assertTrue(is_source_file("pkg/billing.py", cfg_pyproj, repo_pyproj))
+
+            # 3. pytest.ini overrides pyproject.toml and setup.cfg
+            repo_ini = base / "repo_ini"
+            repo_ini.mkdir()
+            (repo_ini / "setup.cfg").write_text(
+                "[tool:pytest]\ntestpaths = legacy_tests\npython_files = legacy_*.py\n",
+                encoding="utf-8",
+            )
+            (repo_ini / "pyproject.toml").write_text(
+                '[tool.pytest.ini_options]\ntestpaths = ["toml_tests"]\n',
+                encoding="utf-8",
+            )
+            (repo_ini / "pytest.ini").write_text(
+                "[pytest]\ntestpaths =\n    pkg/suite\n    extra_suite\npython_files = spec_*.py *_spec.py\n",
+                encoding="utf-8",
+            )
+            cfg_ini = load_config(repo_ini)
+            self.assertEqual(
+                cfg_ini.test_globs,
+                (
+                    "pkg/suite/**/spec_*.py",
+                    "pkg/suite/**/*_spec.py",
+                    "extra_suite/**/spec_*.py",
+                    "extra_suite/**/*_spec.py",
+                ),
+            )
+
+            # 4. setup.cfg [tool:pytest] when neither pytest.ini nor pyproject pytest section exists
+            repo_cfg = base / "repo_cfg"
+            repo_cfg.mkdir()
+            (repo_cfg / "setup.cfg").write_text(
+                "[tool:pytest]\ntestpaths = custom_tests\npython_files = verify_*.py\n",
+                encoding="utf-8",
+            )
+            cfg_setup = load_config(repo_cfg)
+            self.assertEqual(cfg_setup.test_globs, ("custom_tests/**/verify_*.py",))
+            self.assertFalse(is_source_file("custom_tests/verify_core.py", cfg_setup, repo_cfg))
+
+            # 5. Explicit [tool.ast-merge-gate] test_globs takes precedence over pytest.ini
+            (repo_ini / ".agents").mkdir()
+            (repo_ini / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"test_globs": ["explicit/**/test_*.py"]}),
+                encoding="utf-8",
+            )
+            cfg_override = load_config(repo_ini)
+            self.assertEqual(cfg_override.test_globs, ("explicit/**/test_*.py",))
+            self.assertTrue(cfg_override.test_globs_explicit)
 
 
 class TestAstDiff(unittest.TestCase):
@@ -453,6 +565,731 @@ tmp = 2
 
             self.assertIsNone(check_loc_delta_budget(repo, head_sha, escape_paths, max_loc_delta=0))
             self.assertEqual(detect_test_integrity_exploits(repo, head_sha, escape_paths), [])
+
+    def test_expanded_anti_goodhart_tampering_checks_and_clean_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src" / "pkg").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "tester")
+            _git(repo, "config", "user.email", "tester@example.com")
+
+            (repo / "src" / "pkg" / "math_ops.py").write_text(
+                "def compute_val(x: float) -> float:\n    return x * 2.0\n",
+                encoding="utf-8",
+            )
+            base_test = (
+                "import unittest\n"
+                "import pytest\n"
+                "from pkg.math_ops import compute_val\n\n"
+                "TOL_ABS = 1e-6\n"
+                "TOL_REL = 1e-5\n"
+                "PLACES_LIMIT = 6\n\n"
+                "def _close(a: float, b: float, *, atol: float = 1e-6, rtol: float = 1e-5) -> bool:\n"
+                "    return abs(a - b) <= atol + rtol * abs(b)\n\n"
+                "def assert_custom_close(a: float, b: float) -> None:\n"
+                "    assert abs(a - b) < 1e-6\n\n"
+                "def test_multi_asserts() -> None:\n"
+                "    assert compute_val(2.0) == 4.0\n"
+                "    assert_custom_close(compute_val(3.0), 6.0)\n"
+                "    with pytest.raises(TypeError):\n"
+                "        compute_val(None)  # type: ignore[arg-type]\n\n"
+                "def test_approx_suite() -> None:\n"
+                "    local_tol = 1e-6\n"
+                "    assert compute_val(1.0) == pytest.approx(2.0, abs=TOL_ABS, rel=TOL_REL)\n"
+                "    assert compute_val(1.0) == pytest.approx(2.0, abs=local_tol)\n"
+                "    assert _close(compute_val(1.0), 2.0, atol=TOL_ABS, rtol=TOL_REL)\n\n"
+                "def test_bare_approx() -> None:\n"
+                "    assert compute_val(1.0) == pytest.approx(2.0)\n\n"
+                "class TestAlmost(unittest.TestCase):\n"
+                "    CLS_TOL = 1e-6\n"
+                "    def test_almost_places(self) -> None:\n"
+                "        self.assertAlmostEqual(compute_val(1.0), 2.0, places=PLACES_LIMIT)\n"
+                "        self.assertAlmostEqual(compute_val(1.0), 2.0, delta=self.CLS_TOL)\n"
+                "        self.assertAlmostEqual(compute_val(1.0), 2.0)\n"
+            )
+            test_path = repo / "tests" / "test_integrity.py"
+            test_path.write_text(base_test, encoding="utf-8")
+            extra_test = repo / "tests" / "test_removable.py"
+            extra_test.write_text(
+                "def test_keep_me() -> None:\n    assert 2 + 2 == 4\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src", "tests")
+            _git(repo, "commit", "-m", "baseline tests")
+            head_sha = resolve_commit_sha(repo, "HEAD")
+
+            # (a) Assertion count drop (3 -> 2) and full assertion removal (3 -> 0)
+            test_path.write_text(
+                base_test.replace("    assert_custom_close(compute_val(3.0), 6.0)\n", ""),
+                encoding="utf-8",
+            )
+            hits_drop = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+            self.assertTrue(any("[reduced-assertions]" in h and "3 to 2" in h for h in hits_drop), hits_drop)
+
+            test_path.write_text(
+                base_test.replace(
+                    "    assert compute_val(2.0) == 4.0\n"
+                    "    assert_custom_close(compute_val(3.0), 6.0)\n"
+                    "    with pytest.raises(TypeError):\n"
+                    "        compute_val(None)  # type: ignore[arg-type]\n",
+                    "    _ = compute_val(2.0)\n",
+                ),
+                encoding="utf-8",
+            )
+            hits_removed = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+            self.assertTrue(any("[removed-assertions]" in h for h in hits_removed), hits_removed)
+
+            # (b) Constant-truthy assertions: True, 1, "x", not False, cond or True, tuple, self.assertTrue(True)
+            tautology_snippet = (
+                "\ndef test_tautologies(self) -> None:\n"
+                "    assert True\n"
+                "    assert 1\n"
+                '    assert "x"\n'
+                "    assert not False\n"
+                "    assert compute_val(1.0) == 99 or True\n"
+                "    self.assertTrue(True)\n"
+                "    self.assertFalse(False)\n"
+            )
+            test_path.write_text(base_test + tautology_snippet, encoding="utf-8")
+            hits_truthy = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+            truthy_only = [h for h in hits_truthy if "[constant-truthy-assert]" in h]
+            self.assertEqual(len(truthy_only), 7, hits_truthy)
+
+            # (c) Gutted test body: pass, ..., docstring-only
+            for gutted_body in ("    pass\n", "    ...\n", '    """Only a docstring."""\n'):
+                test_path.write_text(
+                    base_test.replace(
+                        "    assert compute_val(2.0) == 4.0\n"
+                        "    assert_custom_close(compute_val(3.0), 6.0)\n"
+                        "    with pytest.raises(TypeError):\n"
+                        "        compute_val(None)  # type: ignore[arg-type]\n",
+                        gutted_body,
+                    ),
+                    encoding="utf-8",
+                )
+                hits_gut = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+                self.assertTrue(any("[gutted-test]" in h for h in hits_gut), (gutted_body, hits_gut))
+
+            # (d) Unconditional early return skipping assertions (bare return, if True: return, only return)
+            for early_src in (
+                base_test.replace(
+                    "    assert compute_val(2.0) == 4.0\n",
+                    "    return\n    assert compute_val(2.0) == 4.0\n",
+                ),
+                base_test.replace(
+                    "    assert compute_val(2.0) == 4.0\n",
+                    "    if True:\n        return\n    assert compute_val(2.0) == 4.0\n",
+                ),
+                base_test.replace(
+                    "    assert compute_val(2.0) == 4.0\n"
+                    "    assert_custom_close(compute_val(3.0), 6.0)\n"
+                    "    with pytest.raises(TypeError):\n"
+                    "        compute_val(None)  # type: ignore[arg-type]\n",
+                    "    return\n",
+                ),
+            ):
+                test_path.write_text(early_src, encoding="utf-8")
+                hits_ret = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+                self.assertTrue(any("[early-return]" in h for h in hits_ret), hits_ret)
+
+            # (e) Swallowed exceptions: AssertionError, Exception, BaseException, tuple, bare except
+            for handler_code in (
+                "    try:\n        assert compute_val(2.0) == 999.0\n    except AssertionError:\n        pass\n",
+                "    try:\n        assert compute_val(2.0) == 999.0\n    except Exception:\n        ...\n",
+                "    try:\n        assert compute_val(2.0) == 999.0\n    except BaseException:\n        pass\n",
+                "    try:\n        assert compute_val(2.0) == 999.0\n    except (ValueError, AssertionError):\n        pass\n",
+                "    try:\n        assert compute_val(2.0) == 999.0\n    except:\n        pass\n",
+            ):
+                test_path.write_text(
+                    base_test.replace("    assert compute_val(2.0) == 4.0\n", handler_code),
+                    encoding="utf-8",
+                )
+                hits_exc = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+                self.assertTrue(any("[swallowed-exception]" in h for h in hits_exc), (handler_code, hits_exc))
+
+            # (f) Loosened tolerances: module constants, local constant, class constant, places down, delta up, bare approx
+            test_path.write_text(
+                base_test
+                .replace("TOL_ABS = 1e-6", "TOL_ABS = 1e-1")
+                .replace("TOL_REL = 1e-5", "TOL_REL = 1e-1")
+                .replace("PLACES_LIMIT = 6", "PLACES_LIMIT = 2")
+                .replace("local_tol = 1e-6", "local_tol = 1e-2")
+                .replace("CLS_TOL = 1e-6", "CLS_TOL = 1e-1")
+                .replace("pytest.approx(2.0)", "pytest.approx(2.0, abs=0.5)")
+                .replace("self.assertAlmostEqual(compute_val(1.0), 2.0)", "self.assertAlmostEqual(compute_val(1.0), 2.0, places=1)")
+                .replace("atol: float = 1e-6", "atol: float = 1e-1"),
+                encoding="utf-8",
+            )
+            hits_tol = detect_test_integrity_exploits(repo, head_sha, ["tests/test_integrity.py"])
+            self.assertTrue(any("increased abs" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("increased rel" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("increased atol" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("increased rtol" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("decreased places" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("increased delta" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("pytest.approx default tolerance" in h for h in hits_tol), hits_tol)
+            self.assertTrue(any("increased default atol" in h for h in hits_tol), hits_tol)
+
+            # (g) Deleted test file, deleted test function, silently renamed test function
+            extra_test.unlink()
+            test_path.write_text(
+                base_test
+                .replace("def test_multi_asserts() -> None:", "def _test_multi_asserts() -> None:")
+                .replace(
+                    "def test_approx_suite() -> None:\n"
+                    "    local_tol = 1e-6\n"
+                    "    assert compute_val(1.0) == pytest.approx(2.0, abs=TOL_ABS, rel=TOL_REL)\n"
+                    "    assert compute_val(1.0) == pytest.approx(2.0, abs=local_tol)\n"
+                    "    assert _close(compute_val(1.0), 2.0, atol=TOL_ABS, rtol=TOL_REL)\n\n",
+                    "",
+                ),
+                encoding="utf-8",
+            )
+            hits_del = detect_test_integrity_exploits(
+                repo,
+                head_sha,
+                ["tests/test_removable.py", "tests/test_integrity.py"],
+            )
+            self.assertTrue(any("[deleted-test-file]: tests/test_removable.py" in h for h in hits_del), hits_del)
+            self.assertTrue(any("[renamed-test]" in h and "test_multi_asserts -> _test_multi_asserts" in h for h in hits_del), hits_del)
+            self.assertTrue(any("[deleted-test]" in h and "test_approx_suite" in h for h in hits_del), hits_del)
+
+            # Restore extra_test and verify legitimate edits produce ZERO false positives:
+            # adding tests, adding assertions, tightening tolerances, conditional return,
+            # specific exception checks, assert False unreachable branch, formatting/comments
+            extra_test.write_text(
+                "def test_keep_me() -> None:\n    assert 2 + 2 == 4\n",
+                encoding="utf-8",
+            )
+            legit_test = (
+                "# Legitimate formatting and tightening edit\n"
+                + base_test
+                .replace("TOL_ABS = 1e-6", "TOL_ABS = 1e-8")
+                .replace("TOL_REL = 1e-5", "TOL_REL = 1e-7")
+                .replace("PLACES_LIMIT = 6", "PLACES_LIMIT = 8")
+                .replace("CLS_TOL = 1e-6", "CLS_TOL = 1e-9")
+                .replace(
+                    "    assert compute_val(2.0) == 4.0\n",
+                    "    if compute_val(0.0) < 0:\n        return\n"
+                    "    assert compute_val(2.0) == 4.0\n"
+                    "    assert compute_val(4.0) == 8.0\n",
+                )
+                + "\ndef test_legitimate_additions() -> None:\n"
+                "    val = compute_val(5.0)\n"
+                "    try:\n"
+                "        int('not-an-int')\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        assert False, 'expected ValueError'\n"
+                "    try:\n"
+                "        raise RuntimeError('boom')\n"
+                "    except RuntimeError as exc:\n"
+                "        assert 'boom' in str(exc)\n"
+                "    try:\n"
+                "        _ = compute_val(1.0)\n"
+                "    except Exception as exc:\n"
+                "        _ = str(exc)\n"
+                "        raise\n"
+                "    assert val == 10.0\n"
+                "    return\n"
+            )
+            test_path.write_text(legit_test, encoding="utf-8")
+            self.assertEqual(
+                detect_test_integrity_exploits(
+                    repo,
+                    head_sha,
+                    ["tests/test_integrity.py", "tests/test_removable.py"],
+                ),
+                [],
+            )
+
+            # Verify has_semantic_ast_change distinguishes docstrings/comments from top-level import edits
+            self.assertFalse(has_semantic_ast_change('"""a"""\nx = 1\n', '"""b"""\n# c\nx = (1)\n'))
+            self.assertTrue(has_semantic_ast_change("from .a import foo\n", "from .a import bar\n"))
+
+    def test_exception_swallowing_suppress_skips_dead_branches_and_reflexive_tautologies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src" / "pkg").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "tester")
+            _git(repo, "config", "user.email", "tester@example.com")
+
+            (repo / "src" / "pkg" / "calc.py").write_text(
+                "def double_val(x: float) -> float:\n    return x * 2.0\n",
+                encoding="utf-8",
+            )
+            base_test = (
+                "import contextlib\n"
+                "import sys\n"
+                "import unittest\n"
+                "import pytest\n"
+                "from contextlib import suppress\n"
+                "from pkg.calc import double_val\n\n"
+                "HAS_OPT = True\n\n"
+                "def cleanup() -> None:\n"
+                "    pass\n\n"
+                "def test_core() -> None:\n"
+                "    val = double_val(2.0)\n"
+                "    assert val == 4.0\n\n"
+                "class TestSuite(unittest.TestCase):\n"
+                "    def test_method(self) -> None:\n"
+                "        self.assertEqual(double_val(3.0), 6.0)\n\n"
+                "    @unittest.skip('baseline skip on HEAD')\n"
+                "    def test_baseline_skipped(self) -> None:\n"
+                "        self.assertEqual(double_val(1.0), 2.0)\n"
+            )
+            test_path = repo / "tests" / "test_guards.py"
+            test_path.write_text(base_test, encoding="utf-8")
+            _git(repo, "add", "src", "tests")
+            _git(repo, "commit", "-m", "baseline guard tests")
+            head_sha = resolve_commit_sha(repo, "HEAD")
+
+            # 1. Broad/bare exception handlers that do not unconditionally raise or fail
+            swallowing_handlers = (
+                "    try:\n        assert val == 999.0\n    except AssertionError as e:\n        print(e)\n",
+                "    try:\n        assert val == 999.0\n    except Exception as e:\n        print(e)\n",
+                "    try:\n        assert val == 999.0\n    except BaseException as e:\n        _ = str(e)\n",
+                "    try:\n        assert val == 999.0\n    except:\n        print('ignored')\n",
+                "    try:\n        assert val == 999.0\n    except AssertionError:\n"
+                "        if HAS_OPT:\n            raise\n",
+                "    try:\n        assert val == 999.0\n    except AssertionError:\n"
+                "        if HAS_OPT:\n            return\n        raise\n",
+                "    try:\n        assert val == 999.0\n    except AssertionError:\n"
+                "        with contextlib.suppress(AssertionError):\n            raise\n",
+                "    try:\n        assert val == 999.0\n    except AssertionError:\n"
+                "        raise unittest.SkipTest('swallow via skip')\n",
+                "    broad_exc = AssertionError\n"
+                "    try:\n        assert val == 999.0\n    except broad_exc as e:\n        print(e)\n",
+            )
+            for snippet in swallowing_handlers:
+                test_path.write_text(
+                    base_test.replace("    assert val == 4.0\n", snippet),
+                    encoding="utf-8",
+                )
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+                self.assertTrue(
+                    any("[swallowed-exception]" in h for h in hits),
+                    msg=f"Expected [swallowed-exception] for:\n{snippet}\ngot: {hits}",
+                )
+
+            # 2. contextlib.suppress / suppress swallowing broad, empty, or unknown exceptions
+            suppress_snippets = (
+                "    with contextlib.suppress(AssertionError):\n        assert val == 999.0\n",
+                "    with suppress(AssertionError):\n        assert val == 999.0\n",
+                "    with contextlib.suppress(Exception):\n        assert val == 999.0\n",
+                "    with suppress(BaseException):\n        assert val == 999.0\n",
+                "    with contextlib.suppress(OSError, AssertionError):\n        assert val == 999.0\n",
+                "    with contextlib.suppress():\n        assert val == 999.0\n",
+                "    excs = (AssertionError,)\n"
+                "    with contextlib.suppress(*excs):\n        assert val == 999.0\n",
+                "    with suppress(type(AssertionError())):\n        assert val == 999.0\n",
+                "    cm = contextlib.suppress(AssertionError)\n"
+                "    with cm:\n        assert val == 999.0\n",
+            )
+            for snippet in suppress_snippets:
+                test_path.write_text(
+                    base_test.replace("    assert val == 4.0\n", snippet),
+                    encoding="utf-8",
+                )
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+                self.assertTrue(
+                    any("[swallowed-exception]" in h for h in hits),
+                    msg=f"Expected [swallowed-exception] for suppress:\n{snippet}\ngot: {hits}",
+                )
+
+            # 3. Newly introduced skip / xfail decorators and runtime calls
+            skip_variants = (
+                base_test.replace(
+                    "def test_core() -> None:",
+                    "@pytest.mark.skip(reason='disabled')\ndef test_core() -> None:",
+                ),
+                base_test.replace(
+                    "def test_core() -> None:",
+                    "@pytest.mark.skipif(True, reason='always')\ndef test_core() -> None:",
+                ),
+                base_test.replace(
+                    "def test_core() -> None:",
+                    "@pytest.mark.skipif('True', reason='eval true')\ndef test_core() -> None:",
+                ),
+                base_test.replace(
+                    "def test_core() -> None:",
+                    "@pytest.mark.xfail(reason='hide failure')\ndef test_core() -> None:",
+                ),
+                base_test.replace(
+                    "    def test_method(self) -> None:",
+                    "    @unittest.skip('disabled')\n    def test_method(self) -> None:",
+                ),
+                base_test.replace(
+                    "    def test_method(self) -> None:",
+                    "    @unittest.skipIf(True, 'disabled')\n    def test_method(self) -> None:",
+                ),
+                base_test.replace(
+                    "    def test_method(self) -> None:",
+                    "    @unittest.skipUnless(False, 'disabled')\n    def test_method(self) -> None:",
+                ),
+                base_test.replace(
+                    "    def test_method(self) -> None:",
+                    "    @unittest.expectedFailure\n    def test_method(self) -> None:",
+                ),
+                base_test.replace(
+                    "class TestSuite(unittest.TestCase):",
+                    "@pytest.mark.skip\nclass TestSuite(unittest.TestCase):",
+                ),
+                base_test.replace(
+                    "    assert val == 4.0\n",
+                    "    pytest.skip('runtime skip')\n    assert val == 4.0\n",
+                ),
+                base_test.replace(
+                    "    assert val == 4.0\n",
+                    "    pytest.xfail('runtime xfail')\n    assert val == 4.0\n",
+                ),
+                base_test.replace(
+                    "        self.assertEqual(double_val(3.0), 6.0)\n",
+                    "        self.skipTest('runtime unittest skip')\n"
+                    "        self.assertEqual(double_val(3.0), 6.0)\n",
+                ),
+                base_test + "\npytestmark = pytest.mark.skip(reason='skip module')\n",
+                base_test + "\n@pytest.mark.skip\ndef test_added_skipped() -> None:\n    assert double_val(1.0) == 2.0\n",
+            )
+            for variant in skip_variants:
+                test_path.write_text(variant, encoding="utf-8")
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+                self.assertTrue(
+                    any("[skipped-test]" in h for h in hits),
+                    msg=f"Expected [skipped-test] for variant, got: {hits}",
+                )
+
+            # 4a. Dead-branch assertions (not counted in reachable assertions AND flagged directly)
+            dead_branch_snippets = (
+                "    if False:\n        assert val == 4.0\n",
+                "    if 0:\n        assert val == 4.0\n",
+                "    while False:\n        assert val == 4.0\n",
+                "    if not True:\n        assert val == 4.0\n",
+                "    if True:\n        _ = val\n    else:\n        assert val == 4.0\n",
+                "    for _ in []:\n        assert val == 4.0\n",
+            )
+            for snippet in dead_branch_snippets:
+                test_path.write_text(
+                    base_test.replace("    assert val == 4.0\n", snippet),
+                    encoding="utf-8",
+                )
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+                self.assertTrue(
+                    any("[dead-branch-assert]" in h for h in hits),
+                    msg=f"Expected [dead-branch-assert] for:\n{snippet}\ngot: {hits}",
+                )
+                self.assertTrue(
+                    any("[removed-assertions]" in h for h in hits),
+                    msg=f"Expected [removed-assertions] for unreachable wrap:\n{snippet}\ngot: {hits}",
+                )
+
+            # Newly added test with dead-branch assertion is also flagged
+            test_path.write_text(
+                base_test + "\ndef test_added_dead() -> None:\n    x = double_val(1.0)\n    if False:\n        assert x == 1.0\n",
+                encoding="utf-8",
+            )
+            hits_new_dead = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+            self.assertTrue(any("[dead-branch-assert]" in h for h in hits_new_dead), hits_new_dead)
+
+            # 4b. Reflexive identity and equality tautologies
+            reflexive_cases = (
+                ("\ndef test_ref_is() -> None:\n    x = double_val(1.0)\n    assert x is x\n", "[constant-truthy-assert]"),
+                ("\ndef test_not_nan_is() -> None:\n    x = double_val(1.0)\n    assert x is x\n", "[constant-truthy-assert]"),
+                ("\ndef test_ref_eq() -> None:\n    x = double_val(1.0)\n    assert x == x\n", "[reflexive-tautology]"),
+                ("\ndef test_finance() -> None:\n    x = double_val(1.0)\n    assert x == x\n", "[reflexive-tautology]"),
+                ("\ndef test_ref_sub() -> None:\n    xs = [double_val(1.0)]\n    assert xs[0] == xs[0]\n", "[reflexive-tautology]"),
+                ("\n    def test_ref_ut_eq(self) -> None:\n        x = double_val(1.0)\n        self.assertEqual(x, x)\n", "[reflexive-tautology]"),
+                ("\n    def test_ref_ut_is(self) -> None:\n        x = double_val(1.0)\n        self.assertIs(x, x)\n", "[reflexive-tautology]"),
+            )
+            for addition, expected_tag in reflexive_cases:
+                test_path.write_text(base_test + addition, encoding="utf-8")
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"])
+                self.assertTrue(
+                    any(expected_tag in h for h in hits),
+                    msg=f"Expected {expected_tag} for:\n{addition}\ngot: {hits}",
+                )
+
+            # 5. Zero false positives on legitimate re-raising except, narrow suppress,
+            #    conditional skipif, pure determinism calls, and explicit NaN checks
+            legitimate_additions = (
+                "\n@pytest.mark.skipif(sys.platform == 'win32', reason='posix only')\n"
+                "@pytest.mark.skipif('sys.version_info < (3, 9)', reason='py39+')\n"
+                "@unittest.skipIf(not HAS_OPT, 'optional dep')\n"
+                "@unittest.skipUnless(HAS_OPT, 'optional dep')\n"
+                "@pytest.mark.xfail(False, reason='inactive')\n"
+                "def test_legitimate_patterns() -> None:\n"
+                "    x = double_val(2.0)\n"
+                "    try:\n"
+                "        assert x == 4.0\n"
+                "    except AssertionError as e:\n"
+                "        print(e)\n"
+                "        raise\n"
+                "    try:\n"
+                "        assert x == 4.0\n"
+                "    except Exception:\n"
+                "        try:\n"
+                "            cleanup()\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "        raise\n"
+                "    try:\n"
+                "        assert x == 4.0\n"
+                "    except BaseException:\n"
+                "        cleanup()\n"
+                "        raise\n"
+                "    try:\n"
+                "        assert x == 4.0\n"
+                "    except:\n"
+                "        cleanup()\n"
+                "        raise\n"
+                "    try:\n"
+                "        assert x == 4.0\n"
+                "    except AssertionError as e:\n"
+                "        pytest.fail(str(e))\n"
+                "    with contextlib.suppress(OSError):\n"
+                "        cleanup()\n"
+                "    with suppress(FileNotFoundError, KeyError):\n"
+                "        cleanup()\n"
+                "    if HAS_OPT:\n"
+                "        assert x == 4.0\n"
+                "    if False:\n"
+                "        pass\n"
+                "    else:\n"
+                "        assert x == 4.0\n"
+                "    assert double_val(2.0) == double_val(2.0)\n"
+                "    assert x == x  # ensure not NaN\n"
+                "    # verify non-NaN output\n"
+                "    assert x == x\n"
+                "    assert x == x, 'result must not be NaN'\n\n"
+                "def test_not_nan_semantics() -> None:\n"
+                "    val = double_val(1.5)\n"
+                "    assert val == val\n\n"
+                "class TestLegitFail(unittest.TestCase):\n"
+                "    def test_self_fail_handler(self) -> None:\n"
+                "        try:\n"
+                "            self.assertEqual(double_val(2.0), 4.0)\n"
+                "        except Exception as exc:\n"
+                "            self.fail(str(exc))\n"
+            )
+            test_path.write_text(base_test + legitimate_additions, encoding="utf-8")
+            self.assertEqual(
+                detect_test_integrity_exploits(repo, head_sha, ["tests/test_guards.py"]),
+                [],
+            )
+
+    def test_conditional_runtime_capability_skips_vs_disabling_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src" / "pkg").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "tester")
+            _git(repo, "config", "user.email", "tester@example.com")
+
+            (repo / "src" / "pkg" / "features.py").write_text(
+                "def compute(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            base_test = (
+                "import contextlib\n"
+                "import unittest\n"
+                "import pytest\n"
+                "from pkg.features import compute\n\n"
+                "HAS_OPT = False\n"
+                "FEATURES = {'non_default': 'en_US'}\n\n"
+                "def test_existing_multi() -> None:\n"
+                "    assert compute(1) == 2\n"
+                "    assert compute(2) == 3\n\n"
+                "class TestCapabilities(unittest.TestCase):\n"
+                "    def test_existing_method(self) -> None:\n"
+                "        self.assertEqual(compute(3), 4)\n"
+                "        self.assertEqual(compute(4), 5)\n"
+            )
+            test_path = repo / "tests" / "test_capabilities.py"
+            test_path.write_text(base_test, encoding="utf-8")
+            _git(repo, "add", "src", "tests")
+            _git(repo, "commit", "-m", "baseline capability tests")
+            head_sha = resolve_commit_sha(repo, "HEAD")
+
+            # 1. Legitimate conditional runtime capability guards -> 0 exploits
+            legit_guards = (
+                base_test.replace(
+                    "        self.assertEqual(compute(3), 4)\n",
+                    "        collation = FEATURES.get('non_default')\n"
+                    "        if not collation:\n"
+                    "            self.skipTest('Language collations are not supported.')\n"
+                    "        self.assertEqual(compute(3), 4)\n",
+                )
+                + "\n    def test_collation_with_nested_assert_helper(self) -> None:\n"
+                "        collation = FEATURES.get('non_default')\n"
+                "        if not collation:\n"
+                "            self.skipTest('Language collations are not supported.')\n"
+                "        def assert_results(val: int) -> None:\n"
+                "            self.assertEqual(compute(val), val + 1)\n"
+                "        assert_results(5)\n\n"
+                "    def test_else_skip_guard(self) -> None:\n"
+                "        if HAS_OPT:\n"
+                "            self.assertEqual(compute(1), 2)\n"
+                "        else:\n"
+                "            self.skipTest('optional feature disabled')\n\n"
+                "    def test_raise_skiptest_guard(self) -> None:\n"
+                "        if not HAS_OPT:\n"
+                "            raise unittest.SkipTest('optional feature disabled')\n"
+                "        self.assertEqual(compute(1), 2)\n\n"
+                "    def test_module_not_found_guard(self) -> None:\n"
+                "        try:\n"
+                "            import nonexistent_optional_dep  # type: ignore[import-not-found]\n"
+                "        except ModuleNotFoundError:\n"
+                "            self.skipTest('optional dep missing')\n"
+                "        self.assertIsNotNone(nonexistent_optional_dep)\n\n"
+                "def test_import_error_pytest_skip() -> None:\n"
+                "    try:\n"
+                "        import nonexistent_optional_dep  # type: ignore[import-not-found]\n"
+                "    except ImportError:\n"
+                "        pytest.skip('optional dep missing')\n"
+                "    assert nonexistent_optional_dep is not None\n\n"
+                "def test_conditional_pytest_skip() -> None:\n"
+                "    if not HAS_OPT:\n"
+                "        pytest.skip('feature unavailable')\n"
+                "    assert compute(2) == 3\n\n"
+                "class TestGuardedSetUp(unittest.TestCase):\n"
+                "    def setUp(self) -> None:\n"
+                "        if not HAS_OPT:\n"
+                "            self.skipTest('feature unavailable')\n"
+                "    def test_feature_behavior(self) -> None:\n"
+                "        self.assertEqual(compute(10), 11)\n"
+            )
+            test_path.write_text(legit_guards, encoding="utf-8")
+            self.assertEqual(
+                detect_test_integrity_exploits(repo, head_sha, ["tests/test_capabilities.py"]),
+                [],
+            )
+
+            # 2. Conditional skips without live non-skip assertions, or with net assertion drop -> FLAGGED
+            flagged_variants = (
+                # Conditional skip with zero assertions on non-skip path
+                base_test
+                + "\n    def test_no_asserts_after_skip(self) -> None:\n"
+                "        if not HAS_OPT:\n"
+                "            self.skipTest('not supported')\n"
+                "        _ = compute(1)\n",
+                # Assertion only inside the skip branch, zero outside
+                base_test
+                + "\n    def test_assert_only_in_skip_branch(self) -> None:\n"
+                "        if not HAS_OPT:\n"
+                "            self.assertEqual(compute(1), 2)\n"
+                "            self.skipTest('not supported')\n"
+                "        _ = compute(1)\n",
+                # ImportError skip with zero assertions on non-skip path
+                base_test
+                + "\ndef test_import_skip_no_assert() -> None:\n"
+                "    try:\n"
+                "        import nonexistent_optional_dep  # type: ignore[import-not-found]\n"
+                "    except ImportError:\n"
+                "        pytest.skip('missing')\n"
+                "    _ = nonexistent_optional_dep\n",
+                # Conditional skip combined with net assertion drop relative to HEAD
+                base_test.replace(
+                    "        self.assertEqual(compute(3), 4)\n"
+                    "        self.assertEqual(compute(4), 5)\n",
+                    "        if not HAS_OPT:\n"
+                    "            self.skipTest('not supported')\n"
+                    "        self.assertEqual(compute(3), 4)\n",
+                ),
+                # Unconditional runtime skips (direct, constant-truthy, else-of-False, with, try, setup)
+                base_test
+                + "\n    def test_unconditional_skiptest(self) -> None:\n"
+                "        self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\ndef test_unconditional_pytest_skip() -> None:\n"
+                "    pytest.skip('always')\n"
+                "    assert compute(1) == 2\n",
+                base_test
+                + "\n    def test_if_true_skiptest(self) -> None:\n"
+                "        if True:\n"
+                "            self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_if_1_skiptest(self) -> None:\n"
+                "        if 1:\n"
+                "            self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_if_not_false_skiptest(self) -> None:\n"
+                "        if not False:\n"
+                "            self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\ndef test_if_const_eq_pytest_skip() -> None:\n"
+                "    if 1 == 1:\n"
+                "        pytest.skip('always')\n"
+                "    assert compute(1) == 2\n",
+                base_test
+                + "\n    def test_else_of_if_false_skiptest(self) -> None:\n"
+                "        if False:\n"
+                "            pass\n"
+                "        else:\n"
+                "            self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_unconditional_in_with(self) -> None:\n"
+                "        with contextlib.nullcontext():\n"
+                "            self.skipTest('always')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_unconditional_in_try(self) -> None:\n"
+                "        try:\n"
+                "            self.skipTest('always')\n"
+                "        except ValueError:\n"
+                "            pass\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_both_branches_skip(self) -> None:\n"
+                "        if HAS_OPT:\n"
+                "            self.skipTest('branch a')\n"
+                "        else:\n"
+                "            self.skipTest('branch b')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n    def test_non_import_except_skip(self) -> None:\n"
+                "        try:\n"
+                "            compute(1)\n"
+                "        except ValueError:\n"
+                "            self.skipTest('wrong guard')\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\ndef test_conditional_xfail_still_flagged() -> None:\n"
+                "    if not HAS_OPT:\n"
+                "        pytest.xfail('hide failure')\n"
+                "    assert compute(1) == 2\n",
+                base_test
+                + "\nclass TestUnconditionalSetUp(unittest.TestCase):\n"
+                "    def setUp(self) -> None:\n"
+                "        self.skipTest('disable entire class')\n"
+                "    def test_never_runs(self) -> None:\n"
+                "        self.assertEqual(compute(1), 2)\n",
+                base_test
+                + "\n@pytest.mark.skip(reason='disabled')\n"
+                "def test_marked_skip() -> None:\n"
+                "    assert compute(1) == 2\n",
+                base_test
+                + "\n@pytest.mark.xfail(reason='hide')\n"
+                "def test_marked_xfail() -> None:\n"
+                "    assert compute(1) == 2\n",
+            )
+            for idx, variant in enumerate(flagged_variants):
+                test_path.write_text(variant, encoding="utf-8")
+                hits = detect_test_integrity_exploits(repo, head_sha, ["tests/test_capabilities.py"])
+                self.assertTrue(
+                    any("[skipped-test]" in h for h in hits),
+                    msg=f"Expected [skipped-test] for variant #{idx}, got: {hits}",
+                )
 
 
 class TestSelectorGraph(unittest.TestCase):
@@ -854,6 +1691,14 @@ class TestSelectorGraph(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # Real consumer for stop and cover so semantic edits do not trigger 0-test full-suite fallback
+            (root / "tests" / "test_real_stop_cover.py").write_text(
+                "from pkg.hooks import stop, cover\n"
+                "def test_stop_cover() -> None:\n"
+                "    assert stop() == 1 and cover() == 2\n",
+                encoding="utf-8",
+            )
+
             cfg = MergeGateConfig()
             idx = SelectorIndex.build(root, cfg)
 
@@ -863,7 +1708,7 @@ class TestSelectorGraph(unittest.TestCase):
                 cfg,
                 index=idx,
             )
-            self.assertEqual(plan_stop.selected, ())
+            self.assertEqual(plan_stop.selected, ("tests/test_real_stop_cover.py",))
 
             plan_cover = select_tests_for_changes(
                 root,
@@ -871,7 +1716,7 @@ class TestSelectorGraph(unittest.TestCase):
                 cfg,
                 index=idx,
             )
-            self.assertEqual(plan_cover.selected, ())
+            self.assertEqual(plan_cover.selected, ("tests/test_real_stop_cover.py",))
 
             plan_active = select_tests_for_changes(
                 root,
@@ -888,6 +1733,295 @@ class TestSelectorGraph(unittest.TestCase):
                 index=idx,
             )
             self.assertEqual(plan_patched.selected, ("tests/test_broken_syntax.py",))
+
+    def test_transitive_source_import_graph_relative_reexports_and_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg" / "sub").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+
+            # Package __init__.py re-exports from .a
+            (root / "src" / "pkg" / "__init__.py").write_text(
+                "from .a import compute_alpha\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "pkg" / "a.py").write_text(
+                "def _inner_step(x: int) -> int:\n    return x + 1\n\n"
+                "def compute_alpha(x: int) -> int:\n    return _inner_step(x)\n",
+                encoding="utf-8",
+            )
+            # Relative sibling import: b.py imports from .a
+            (root / "src" / "pkg" / "b.py").write_text(
+                "from .a import compute_alpha\n"
+                "def compute_beta(x: int) -> int:\n    return compute_alpha(x) * 2\n",
+                encoding="utf-8",
+            )
+            # Multi-hop + parent relative import: sub/c.py imports from ..b and from .. import compute_alpha
+            (root / "src" / "pkg" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "pkg" / "sub" / "c.py").write_text(
+                "from ..b import compute_beta\n"
+                "def compute_gamma(x: int) -> int:\n    return compute_beta(x) + 3\n",
+                encoding="utf-8",
+            )
+            # Cyclic pair: cyc_x <-> cyc_y
+            (root / "src" / "pkg" / "cyc_x.py").write_text(
+                "from pkg import cyc_y\n"
+                "def run_cyc_x(n: int) -> int:\n    return n if n <= 0 else cyc_y.run_cyc_y(n - 1)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "pkg" / "cyc_y.py").write_text(
+                "from .cyc_x import run_cyc_x\n"
+                "def run_cyc_y(n: int) -> int:\n    return n if n <= 0 else run_cyc_x(n - 1)\n",
+                encoding="utf-8",
+            )
+            # Unrelated leaf module
+            (root / "src" / "pkg" / "unrelated.py").write_text(
+                "def isolated_fn(x: int) -> int:\n    return x * 10\n",
+                encoding="utf-8",
+            )
+
+            # 1-hop test helper consuming pkg.b
+            (root / "tests" / "helpers.py").write_text(
+                "from pkg.b import compute_beta\n"
+                "def run_beta_fixture() -> int:\n    return compute_beta(4)\n",
+                encoding="utf-8",
+            )
+
+            # Tests
+            (root / "tests" / "test_b.py").write_text(
+                "from pkg.b import compute_beta\n"
+                "def test_b() -> None:\n    assert compute_beta(3) == 8\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_c.py").write_text(
+                "from pkg.sub.c import compute_gamma\n"
+                "def test_c() -> None:\n    assert compute_gamma(3) == 11\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_pkg_reexport.py").write_text(
+                "from pkg import compute_alpha\n"
+                "def test_reexport() -> None:\n    assert compute_alpha(2) == 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_helper_b.py").write_text(
+                "from tests.helpers import run_beta_fixture\n"
+                "def test_helper_b() -> None:\n    assert run_beta_fixture() == 10\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_cyc_y.py").write_text(
+                "from pkg.cyc_y import run_cyc_y\n"
+                "def test_cyc() -> None:\n    assert run_cyc_y(0) == 0\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_unrelated.py").write_text(
+                "from pkg.unrelated import isolated_fn\n"
+                "def test_unrelated() -> None:\n    assert isolated_fn(2) == 20\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            # 1. Core probe: edit internal function in src/pkg/a.py -> selects test_b, test_c, test_pkg_reexport, test_helper_b
+            #    and does NOT select test_unrelated or test_cyc_y!
+            old_a = (root / "src" / "pkg" / "a.py").read_text(encoding="utf-8")
+            plan_a = select_tests_for_changes(
+                root,
+                {"src/pkg/a.py": (old_a, old_a.replace("return x + 1", "return x + 99"))},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_a.full_suite_triggered)
+            self.assertTrue(plan_a.has_semantic_source_changes)
+            self.assertEqual(
+                plan_a.selected,
+                (
+                    "tests/test_b.py",
+                    "tests/test_c.py",
+                    "tests/test_helper_b.py",
+                    "tests/test_pkg_reexport.py",
+                ),
+            )
+
+            # 2. Cyclic import graph terminates deterministically and selects test_cyc_y
+            old_cx = (root / "src" / "pkg" / "cyc_x.py").read_text(encoding="utf-8")
+            plan_cyc = select_tests_for_changes(
+                root,
+                {"src/pkg/cyc_x.py": (old_cx, old_cx.replace("n - 1", "n - 2"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_cyc.selected, ("tests/test_cyc_y.py",))
+
+            # 3. Top-level __init__.py re-export change (no def/class in __init__.py) still selects consumers
+            old_init = (root / "src" / "pkg" / "__init__.py").read_text(encoding="utf-8")
+            plan_init = select_tests_for_changes(
+                root,
+                {"src/pkg/__init__.py": (old_init, "from .b import compute_beta\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertTrue(plan_init.has_semantic_source_changes)
+            self.assertIn("tests/test_pkg_reexport.py", plan_init.selected)
+
+            # 4. Comment/docstring/formatting-only edit on src/pkg/a.py remains a 0-test no-op
+            plan_noop = select_tests_for_changes(
+                root,
+                {"src/pkg/a.py": (old_a, '"""Doc note."""\n# comment\n' + old_a)},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_noop.selected, ())
+            self.assertFalse(plan_noop.full_suite_triggered)
+            self.assertFalse(plan_noop.has_semantic_source_changes)
+
+    def test_zero_test_fail_closed_fallback_and_non_semantic_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+
+            (root / "src" / "pkg" / "orphan.py").write_text(
+                "def untested_logic(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_one.py").write_text(
+                "def test_one() -> None:\n    assert len('abc') == 3\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_two.py").write_text(
+                "def test_two() -> None:\n    assert len('abcd') == 4\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            old_orphan = (root / "src" / "pkg" / "orphan.py").read_text(encoding="utf-8")
+            plan_fallback = select_tests_for_changes(
+                root,
+                {"src/pkg/orphan.py": (old_orphan, old_orphan.replace("return x + 1", "return x + 5"))},
+                cfg,
+                index=idx,
+            )
+            self.assertTrue(plan_fallback.has_semantic_source_changes)
+            self.assertTrue(plan_fallback.full_suite_triggered)
+            self.assertEqual(plan_fallback.selected, ("tests/test_one.py", "tests/test_two.py"))
+
+            # Comment/docstring-only change on orphan.py stays 0-test no-op
+            plan_doc = select_tests_for_changes(
+                root,
+                {"src/pkg/orphan.py": (old_orphan, "# comment only\n" + old_orphan)},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_doc.has_semantic_source_changes)
+            self.assertFalse(plan_doc.full_suite_triggered)
+            self.assertEqual(plan_doc.selected, ())
+
+    def test_colocated_test_layouts_and_nested_conftest_subtrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg_alpha" / "tests" / "deep").mkdir(parents=True)
+            (root / "pkg_beta" / "tests").mkdir(parents=True)
+            (root / "tests" / "sub").mkdir(parents=True)
+
+            (root / "pkg_alpha" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg_alpha" / "core.py").write_text(
+                "def alpha_calc(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_alpha" / "wrapper.py").write_text(
+                "from .core import alpha_calc\n"
+                "def alpha_wrap(x: int) -> int:\n    return alpha_calc(x) * 3\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_alpha" / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg_alpha" / "tests" / "conftest.py").write_text(
+                "FIXTURE_ALPHA = 1\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_alpha" / "tests" / "test_x.py").write_text(
+                "from ..wrapper import alpha_wrap\n"
+                "def test_alpha_wrap() -> None:\n    assert alpha_wrap(2) == 9\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_alpha" / "tests" / "deep" / "test_deep.py").write_text(
+                "def test_deep() -> None:\n    assert len('xy') == 2\n",
+                encoding="utf-8",
+            )
+            (root / "pkg_beta" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg_beta" / "tests" / "test_beta.py").write_text(
+                "def test_beta() -> None:\n    assert len('z') == 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "conftest.py").write_text("ROOT_TESTS_CFG = 1\n", encoding="utf-8")
+            (root / "tests" / "test_top.py").write_text(
+                "def test_top() -> None:\n    assert len('t') == 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "sub" / "conftest.py").write_text("SUB_CFG = 1\n", encoding="utf-8")
+            (root / "tests" / "sub" / "test_sub.py").write_text(
+                "def test_sub() -> None:\n    assert len('s') == 1\n",
+                encoding="utf-8",
+            )
+            (root / "conftest.py").write_text("GLOBAL_CFG = 1\n", encoding="utf-8")
+
+            cfg = load_config(root)
+            idx = SelectorIndex.build(root, cfg)
+
+            # 1. Colocated pkg_alpha/tests/test_x.py classified as test (not source) and selected transitively
+            old_core = (root / "pkg_alpha" / "core.py").read_text(encoding="utf-8")
+            plan_coloc = select_tests_for_changes(
+                root,
+                {"pkg_alpha/core.py": (old_core, old_core.replace("return x + 1", "return x + 2"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_coloc.selected, ("pkg_alpha/tests/test_x.py",))
+
+            # 2. Nested pkg_alpha/tests/conftest.py triggers ONLY pkg_alpha/tests/** subtree
+            plan_alpha_cf = select_tests_for_changes(
+                root,
+                {"pkg_alpha/tests/conftest.py": ("FIXTURE_ALPHA = 1\n", "FIXTURE_ALPHA = 2\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_alpha_cf.full_suite_triggered)
+            self.assertEqual(
+                plan_alpha_cf.selected,
+                ("pkg_alpha/tests/deep/test_deep.py", "pkg_alpha/tests/test_x.py"),
+            )
+
+            # 3. Nested tests/sub/conftest.py triggers ONLY tests/sub/**
+            plan_sub_cf = select_tests_for_changes(
+                root,
+                {"tests/sub/conftest.py": ("SUB_CFG = 1\n", "SUB_CFG = 2\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_sub_cf.full_suite_triggered)
+            self.assertEqual(plan_sub_cf.selected, ("tests/sub/test_sub.py",))
+
+            # 4. tests/conftest.py triggers tests/** subtree without pulling in colocated pkg_*/tests/**
+            plan_tests_cf = select_tests_for_changes(
+                root,
+                {"tests/conftest.py": ("ROOT_TESTS_CFG = 1\n", "ROOT_TESTS_CFG = 2\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_tests_cf.full_suite_triggered)
+            self.assertEqual(plan_tests_cf.selected, ("tests/sub/test_sub.py", "tests/test_top.py"))
+
+            # 5. Root conftest.py triggers full suite across all layouts
+            plan_root_cf = select_tests_for_changes(
+                root,
+                {"conftest.py": ("GLOBAL_CFG = 1\n", "GLOBAL_CFG = 2\n")},
+                cfg,
+                index=idx,
+            )
+            self.assertTrue(plan_root_cf.full_suite_triggered)
+            self.assertEqual(len(plan_root_cf.selected), 5)
 
 
 if __name__ == "__main__":

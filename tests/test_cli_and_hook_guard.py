@@ -122,7 +122,11 @@ class TestCliAndHookGuard(unittest.TestCase):
 
             # --since HEAD includes untracked .py test files
             (repo / "tests" / "test_untracked.py").write_text(
-                "import unittest\nclass TestU(unittest.TestCase):\n    def test_u(self): self.assertTrue(True)\n",
+                "import unittest\n"
+                "from app.mathmod import double_val\n"
+                "class TestU(unittest.TestCase):\n"
+                "    def test_u(self) -> None:\n"
+                "        self.assertEqual(double_val(2), 4)\n",
                 encoding="utf-8",
             )
             buf = io.StringIO()
@@ -643,6 +647,104 @@ class TestCliAndHookGuard(unittest.TestCase):
                         selected_tests=("tests/test_mathmod.py",),
                         elapsed_s=0.01,
                     )
+
+    def test_zero_test_fail_closed_blocks_pass_receipt_in_all_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_notests"
+            repo.mkdir(parents=True)
+            run_git(repo, "init", "-b", "main", check=True)
+            run_git(repo, "config", "user.name", "tester", check=True)
+            run_git(repo, "config", "user.email", "tester@example.com", check=True)
+
+            (repo / ".gitignore").write_text(".agents/state/\n__pycache__/\n", encoding="utf-8")
+            (repo / "src" / "app").mkdir(parents=True)
+            (repo / ".agents").mkdir(parents=True)
+            (repo / "src" / "app" / "__init__.py").write_text("", encoding="utf-8")
+            (repo / "src" / "app" / "core.py").write_text(
+                "def compute_x(n: int) -> int:\n    return n + 1\n",
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "merge-gate.json").write_text(
+                json.dumps({"min_free_ram_gb": 0.01}),
+                encoding="utf-8",
+            )
+            run_git(repo, "add", ".gitignore", "src", ".agents/merge-gate.json", check=True)
+            run_git(repo, "commit", "-m", "init repo without tests", check=True)
+
+            # Branch with semantic source change and zero tests in repo
+            run_git(repo, "checkout", "-b", "feat-sem-notests", check=True)
+            (repo / "src" / "app" / "core.py").write_text(
+                "def compute_x(n: int) -> int:\n    return n + 2\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "src/app/core.py", check=True)
+            run_git(repo, "commit", "-m", "semantic edit without tests", check=True)
+            run_git(repo, "checkout", "main", check=True)
+
+            receipt_path = repo / ".agents" / "state" / "merge_gate_receipt.json"
+
+            # 1. Ephemeral worktree mode MUST FAIL and write NO PASS receipt
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_wt = cli_main(["feat-sem-notests", "--json", "--cwd", str(repo)])
+            self.assertEqual(rc_wt, 1)
+            wt_data = json.loads(buf.getvalue())
+            self.assertEqual(wt_data["status"], "FAIL")
+            self.assertIsNone(wt_data["receipt_written"])
+            self.assertTrue(any("ZERO TESTS EXECUTED:" in f for f in wt_data["failures"]))
+            self.assertFalse(receipt_path.exists())
+
+            # 2. --since HEAD mode MUST FAIL on semantic source edit with 0 tests
+            (repo / "src" / "app" / "core.py").write_text(
+                "def compute_x(n: int) -> int:\n    return n + 3\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_since = cli_main(["--since", "HEAD", "--json", "--cwd", str(repo)])
+            self.assertEqual(rc_since, 1)
+            since_data = json.loads(buf.getvalue())
+            self.assertEqual(since_data["status"], "FAIL")
+            self.assertIsNone(since_data["receipt_written"])
+            self.assertTrue(any("ZERO TESTS EXECUTED:" in f for f in since_data["failures"]))
+            self.assertFalse(receipt_path.exists())
+
+            # 3. Comment/docstring-only source edit MUST PASS as 0-test no-op
+            (repo / "src" / "app" / "core.py").write_text(
+                '"""Docstring only."""\n# Comment only\ndef compute_x(n: int) -> int:\n    return n + 1\n',
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_noop = cli_main(["--since", "HEAD", "--json", "--cwd", str(repo)])
+            self.assertEqual(rc_noop, 0)
+            noop_data = json.loads(buf.getvalue())
+            self.assertEqual(noop_data["status"], "PASS")
+            self.assertEqual(noop_data["plan"]["selected"], [])
+            self.assertFalse(noop_data["plan"]["has_semantic_source_changes"])
+            self.assertTrue(receipt_path.is_file())
+            receipt_path.unlink()
+
+            # 4. Empty test file (0 test cases executed) + semantic edit MUST FAIL in --in-place mode too
+            run_git(repo, "checkout", "--", "src/app/core.py", check=True)
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_empty.py").write_text("VALUE = 1\n", encoding="utf-8")
+            run_git(repo, "add", "tests/test_empty.py", check=True)
+            run_git(repo, "commit", "-m", "add empty test file", check=True)
+
+            run_git(repo, "merge", "--no-ff", "--no-commit", "feat-sem-notests", check=True)
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc_ip = cli_main(["feat-sem-notests", "--in-place", "--json", "--cwd", str(repo)])
+                self.assertEqual(rc_ip, 1)
+                ip_data = json.loads(buf.getvalue())
+                self.assertEqual(ip_data["status"], "FAIL")
+                self.assertIsNone(ip_data["receipt_written"])
+                self.assertTrue(any("ZERO TESTS EXECUTED:" in f for f in ip_data["failures"]))
+                self.assertFalse(receipt_path.exists())
+            finally:
+                run_git(repo, "merge", "--abort", check=False)
 
 
 if __name__ == "__main__":

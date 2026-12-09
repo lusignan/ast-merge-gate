@@ -373,7 +373,14 @@ def build_test_env(work_dir: Path, cfg: MergeGateConfig) -> dict[str, str]:
     src_dir = work_dir / "src"
     if src_dir.is_dir():
         prepend.append(str(src_dir))
-    prepend.append(str(work_dir))
+    for raw_pp in cfg.pythonpaths:
+        contained_pp = resolve_contained_path(work_dir, raw_pp)
+        if contained_pp is not None and contained_pp[1].is_dir():
+            pp_str = str(contained_pp[1])
+            if pp_str not in prepend:
+                prepend.append(pp_str)
+    if str(work_dir) not in prepend:
+        prepend.append(str(work_dir))
     existing = env.get("PYTHONPATH", "")
     if existing:
         prepend.append(existing)
@@ -1057,12 +1064,26 @@ def execute_test_plan(
                 )
                 failures.extend(new_skips)
 
+    if plan.has_semantic_source_changes:
+        total_executed = sum(len(r.passed) + len(r.failed) for r in ordered_results)
+        total_skipped = sum(len(r.skipped) for r in ordered_results)
+        if not ordered_results or total_executed == 0:
+            if total_skipped > 0:
+                failures.append(
+                    f"ZERO TESTS EXECUTED: semantic AST source changes detected but 0 non-skipped tests "
+                    f"were executed ({total_skipped} skipped)"
+                )
+            else:
+                failures.append(
+                    "ZERO TESTS EXECUTED: semantic AST source changes detected but 0 tests were executed"
+                )
+
     for missing in plan.missing_always_run:
         failures.append(f"MISSING ALWAYS_RUN: {missing}")
 
     if cfg.fail_on_test_exploits and plan.changed_files:
         failures.extend(
-            detect_test_integrity_exploits(work_dir, baseline_ref, plan.changed_files)
+            detect_test_integrity_exploits(work_dir, baseline_ref, plan.changed_files, cfg=cfg)
         )
 
     if cfg.max_loc_delta is not None:
