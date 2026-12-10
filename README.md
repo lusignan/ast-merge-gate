@@ -18,11 +18,11 @@ Merging agent-authored branches usually breaks at one of two extremes: running a
 
 Measured live on **Python 3.14.3 (`Darwin arm64`, synthetic 200-module / 300-test / 1-helper repository)** via `PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0` (`49` unit tests, `8,486` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**):
 
-| Scenario | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| Scenario | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|---:|
-| `cold_index_and_select` (3 modules) | 25 | 33.088 | 33.717 | 33.837 | 33.863 |
-| `warm_ast_diff_and_select` (3 modules) | 50 | 1.225 | 1.299 | 1.334 | 1.337 |
-| `warm_docstring_only_noop` (1 module) | 50 | 0.536 | 0.556 | 0.575 | 0.583 |
+| Cold AST index + test selection (3 modules) | 25 | 33.088 | 33.717 | 33.837 | 33.863 |
+| Warm AST diff + test selection (3 modules) | 50 | 1.225 | 1.299 | 1.334 | 1.337 |
+| Docstring-only edit (0 tests run) | 50 | 0.536 | 0.556 | 0.575 | 0.583 |
 
 Pure comment and docstring-only edits resolve in **`0.536 ms` p50** and trigger `0` test runs, while semantic edits resolve impacted tests (including `unittest.mock.patch` and `monkeypatch.setattr` string targets) in **`1.225 ms` p50**.
 
@@ -35,7 +35,7 @@ Measured live on **Python 3.14.3 (`Darwin arm64`, synthetic 60-module / 20-helpe
 | Non-semantic edits (docs, comments, docstrings, whitespace) | 25 | 1,500 runs (`0/25` skipped) | 20 wasted runs (`5/25` skipped) | **`0` runs (`25/25` skipped, `100.0%`)** |
 | Direct symbol regressions (`mod_00..mod_39`) | 45 | `45/45` (`100.0%`; 2,700 runs) | `45/45` (`100.0%`; 45 runs) | **`45/45` (`100.0%`; 45 runs)** |
 | 1-hop test-helper regressions (`mod_40..59 -> helper_k -> test_flow_k`) | 20 | `20/20` (`100.0%`; 1,200 runs) | `0/20` (`0.0%`, `20` escaped; 0 runs) | **`20/20` (`100.0%`; 20 runs)** |
-| Fake-green test-tampering exploits (verified exit `0` under `unittest`) | 7 | `0/7` (`0.0%`; 420 runs) | `0/7` (`0.0%`; 7 runs) | **`7/7` (`100.0%`, `0` FP; 7 runs)** |
+| Fake-green test-tampering exploits (verified exit `0` under `unittest`) | 7 | `0/7` (`0.0%`; 420 runs) | `0/7` (`0.0%`; 7 runs) | **`7/7` (`100.0%`, `0` false positives; 7 runs)** |
 | Config / build full-suite triggers (`pyproject.toml`) | 3 | `3/3` (`100.0%`; 180 runs) | `0/3` (`0.0%`; 0 runs) | **`3/3` (`100.0%` fail-closed; 180 runs)** |
 
 Broken out by change class, `ast-merge-gate` runs **`0` tests** on all `25` non-semantic commits, catches **`45/45` (`100.0%`)** direct regressions and **`20/20` (`100.0%`)** 1-hop helper regressions (versus **`0/20`** for naive filename matching, which allows all `20` helper breaks to merge undetected), triggers fail-closed full-suite runs on **`3/3`** `pyproject.toml` edits, and blocks **`7/7` (`100.0%`)** fake-green test-tampering commits (`3` `sys.exit(0)` / `os._exit(0)`, `2` unconditional `def __eq__: return True`, `2` loosened `atol=1e-6 -> 1e-1`) with **`0/93` false positives** at **`1,094.21 ms`** total overhead (`127.21 ms` index + AST selection; `967.00 ms` git-backed AST exploit scan; `0` LLM tokens).
@@ -46,12 +46,12 @@ Broken out by change class, `ast-merge-gate` runs **`0` tests** on all `25` non-
 
 Replayed read-only across real consecutive `parent->child` commits on `HEAD` (`git diff-tree` + `git cat-file --batch`, zero working-tree mutation) and reproducible on any git checkout via `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo`:
 
-| Repository (Commit Range) | Commits Analyzed | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Strict-Subset Code Commits | Fail-Closed Full-Suite Commits |
+| Repository (Commit Range) | Commit Transitions | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Partial-Suite Code Commits | Fail-Closed Full-Suite Commits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..d88a358`, `26` commits) | 25 | 10 | 250 | **162** | **35.2%** | 7 | 2 | 16 (`9` config/trigger, `7` full-reach) |
-| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..37e9d80`, `10` commits) | 9 | 5 | 45 | **30** | **33.3%** | 3 | 0 | 6 (`4` config/trigger, `2` full-reach) |
+| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..d88a358`, `26` commits) | 25 | 10 | 250 | **162** | **35.2%** | 7 | 2 | 16 (`9` config/trigger, `7` transitive import traversal) |
+| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..37e9d80`, `10` commits) | 9 | 5 | 45 | **30** | **33.3%** | 3 | 0 | 6 (`4` config/trigger, `2` transitive import traversal) |
 
-On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (at `d88a358`: `10` test modules, `171` cases), read-only replay across all `25` consecutive commit transitions completes in **`1,386.27 ms`** (`148.06 ms` index build; `864.24 ms` AST selection; `0` LLM tokens), cutting test-file executions by **`35.2%`** (`162` vs. `250`) while skipping `100%` of tests on `7` doc/asset commits, running surgical subsets on `2` code commits, and failing closed to the full suite on all `9` config/trigger commits plus `7` full-reach commits. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate), replay across all `9` commit transitions completes in **`356.93 ms`**, cutting test-file executions by **`33.3%`** (`30` vs. `45`).
+On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (at `d88a358`: `10` test modules, `171` cases), read-only replay across all `25` consecutive commit transitions completes in **`1,386.27 ms`** (`148.06 ms` index build; `864.24 ms` AST selection; `0` LLM tokens), cutting test-file executions by **`35.2%`** (`162` vs. `250`) while skipping `100%` of tests on `7` doc/asset commits, running surgical subsets on `2` code commits, and failing closed to the full suite on all `9` config/trigger commits plus `7` transitive import traversal commits (where changed symbols reach every test file). On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate), replay across all `9` commit transitions completes in **`356.93 ms`**, cutting test-file executions by **`33.3%`** (`30` vs. `45`).
 
 ---
 
@@ -271,7 +271,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [
 
 ## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
 |---|---|---|---|
 | [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | **[`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate)** | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
@@ -283,4 +283,4 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [
 
 ## License
 
-MIT License. Copyright (c) 2026 Zac de Lusignan. See [LICENSE](LICENSE).
+MIT License. Copyright © 2026 Zac de Lusignan. See [LICENSE](LICENSE).
