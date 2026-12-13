@@ -6,9 +6,11 @@ import hashlib
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,7 @@ def run_git(
     repo_root: Path,
     *args: str,
     check: bool = False,
+    start_new_session: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command in ``repo_root`` and return decoded stdout/stderr."""
     proc = subprocess.run(
@@ -57,6 +60,7 @@ def run_git(
         encoding="utf-8",
         errors="replace",
         check=False,
+        start_new_session=(start_new_session and os.name != "nt"),
     )
     if check and proc.returncode != 0:
         raise WorktreeError(
@@ -228,6 +232,8 @@ def link_ignored_paths(
     wt: Path,
     repo_root: Path,
     excludes: Sequence[str],
+    *,
+    out_links: list[Path] | None = None,
 ) -> list[Path]:
     """Symlink git-ignored files/directories (plus ``.venv``) from ``repo_root`` into ``wt``."""
     proc = run_git(
@@ -247,7 +253,7 @@ def link_ignored_paths(
 
     candidates.sort(key=lambda item: (item.count("/"), item))
     linked_rels: list[str] = []
-    linked_paths: list[Path] = []
+    linked_paths: list[Path] = out_links if out_links is not None else []
 
     for rel in candidates:
         if any(rel == parent or rel.startswith(parent + "/") for parent in linked_rels):
@@ -270,18 +276,243 @@ def link_ignored_paths(
     return linked_paths
 
 
+def _is_windows_junction(path: Path) -> bool:
+    """Return True when ``path`` is a Windows NTFS reparse point / directory junction."""
+    if os.name != "nt":
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(file_attrs & reparse_flag)
+
+
+def _unlink_all_links_in_tree(root: Path) -> None:
+    """Iteratively remove every symlink or Windows junction under ``root`` without traversing targets."""
+    if not root.exists() and not root.is_symlink():
+        return
+    if root.is_symlink():
+        with contextlib.suppress(OSError):
+            root.unlink()
+        return
+    if _is_windows_junction(root):
+        with contextlib.suppress(OSError):
+            os.rmdir(root)
+        return
+
+    stack: list[Path] = [root]
+    while stack:
+        curr = stack.pop()
+        try:
+            with os.scandir(curr) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            entry_path = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    with contextlib.suppress(OSError):
+                        entry_path.unlink()
+                    continue
+                if os.name == "nt" and _is_windows_junction(entry_path):
+                    with contextlib.suppress(OSError):
+                        os.rmdir(entry_path)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry_path)
+            except OSError:
+                continue
+
+
 def unlink_linked_paths(linked_paths: Sequence[Path]) -> None:
     """Safely remove every linked path without ever traversing into the main checkout."""
     for p in reversed(linked_paths):
         try:
             if p.is_symlink():
                 p.unlink()
-            elif os.name == "nt" and p.is_dir():
+            elif _is_windows_junction(p) or (os.name == "nt" and p.is_dir()):
                 os.rmdir(p)
             elif p.is_file():
                 p.unlink()
         except OSError:
             pass
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True when ``pid`` appears to belong to a live process."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return os.name != "nt"
+
+
+def _resolve_git_common_dir(repo_root: Path) -> Path | None:
+    proc = run_git(repo_root, "rev-parse", "--git-common-dir")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    raw = Path(proc.stdout.strip())
+    if not raw.is_absolute():
+        raw = repo_root / raw
+    try:
+        return raw.resolve()
+    except OSError:
+        return None
+
+
+def _worktree_matches_repo(container: Path, expected_common_dir: Path) -> bool:
+    """Validate that ``container/wt/.git`` points to a worktree owned by ``expected_common_dir``."""
+    git_file = container / "wt" / ".git"
+    if not git_file.is_file() or git_file.is_symlink():
+        return False
+    try:
+        content = git_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    gitdir_raw: str | None = None
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_raw = stripped.split(":", 1)[1].strip()
+            break
+    if not gitdir_raw:
+        return False
+    gitdir_path = Path(gitdir_raw)
+    if not gitdir_path.is_absolute():
+        gitdir_path = git_file.parent / gitdir_path
+    try:
+        gitdir_resolved = gitdir_path.resolve()
+    except OSError:
+        return False
+    commondir_file = gitdir_resolved / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if rel_common:
+                cpath = Path(rel_common)
+                if not cpath.is_absolute():
+                    cpath = gitdir_resolved / cpath
+                return cpath.resolve() == expected_common_dir
+        except OSError:
+            pass
+    if gitdir_resolved.parent.name == "worktrees":
+        try:
+            return gitdir_resolved.parent.parent.resolve() == expected_common_dir
+        except OSError:
+            return False
+    return False
+
+
+def reap_stale_worktrees(
+    repo_root: Path,
+    *,
+    missing_pid_grace_seconds: float = 3600.0,
+) -> tuple[Path, ...]:
+    """Reap orphaned ephemeral worktree containers owned by dead PIDs without touching link targets."""
+    try:
+        resolved_root = repo_root.resolve()
+    except OSError:
+        return ()
+
+    prefix = f".{resolved_root.name}-merge-gate-"
+    sibling_dir = resolved_root.parent
+    search_dirs: list[tuple[Path, bool]] = [(sibling_dir, False)]
+    try:
+        fallback_dir = Path(tempfile.gettempdir()).resolve()
+        if fallback_dir != sibling_dir:
+            search_dirs.append((fallback_dir, True))
+    except OSError:
+        pass
+
+    candidates: list[tuple[Path, bool]] = []
+    for base_dir, is_fallback in search_dirs:
+        try:
+            with os.scandir(base_dir) as it:
+                for entry in it:
+                    if not entry.name.startswith(prefix):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            candidates.append((Path(entry.path), is_fallback))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    if not candidates:
+        return ()
+
+    expected_common_dir = _resolve_git_common_dir(resolved_root)
+    now = time.time()
+    reaped: list[Path] = []
+
+    for cand, is_fallback in sorted(candidates, key=lambda item: str(item[0])):
+        wt_dir = cand / "wt"
+        git_file = wt_dir / ".git"
+        if is_fallback:
+            if expected_common_dir is None or not _worktree_matches_repo(cand, expected_common_dir):
+                continue
+        elif (
+            git_file.is_file()
+            and not git_file.is_symlink()
+            and expected_common_dir is not None
+            and not _worktree_matches_repo(cand, expected_common_dir)
+        ):
+            continue
+
+        pid_file = cand / ".owner_pid"
+        should_reap = False
+        parsed_pid: int | None = None
+        if pid_file.is_file() and not pid_file.is_symlink():
+            try:
+                raw_pid = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+                parsed_pid = int(raw_pid)
+            except (OSError, ValueError):
+                parsed_pid = None
+
+        if parsed_pid is not None:
+            should_reap = not _is_pid_alive(parsed_pid)
+        else:
+            try:
+                mtime = cand.stat().st_mtime
+                if wt_dir.exists() and not wt_dir.is_symlink():
+                    mtime = max(mtime, wt_dir.stat().st_mtime)
+                should_reap = (now - mtime) >= missing_pid_grace_seconds
+            except OSError:
+                should_reap = False
+
+        if not should_reap:
+            continue
+
+        _unlink_all_links_in_tree(cand)
+        if wt_dir.exists() and not wt_dir.is_symlink():
+            run_git(
+                resolved_root,
+                "worktree",
+                "remove",
+                "--force",
+                str(wt_dir),
+                start_new_session=True,
+            )
+        _unlink_all_links_in_tree(cand)
+        shutil.rmtree(cand, ignore_errors=True)
+        if not cand.exists():
+            reaped.append(cand)
+
+    if reaped:
+        run_git(resolved_root, "worktree", "prune", start_new_session=True)
+    return tuple(reaped)
 
 
 def _make_sibling_temp_dir(repo_root: Path) -> Path:
@@ -302,26 +533,42 @@ def ephemeral_worktree(
 ) -> Iterator[WorktreeContext]:
     """Create an ephemeral detached worktree, optionally trial-merge ``merge_branch``, and tear down safely."""
     resolved_root = repo_root.resolve()
+    reap_stale_worktrees(resolved_root)
     tmp_container = _make_sibling_temp_dir(resolved_root)
+    with contextlib.suppress(OSError):
+        (tmp_container / ".owner_pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
     wt = tmp_container / "wt"
     linked_paths: list[Path] = []
     worktree_created = False
     cleaned = False
+
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    previous_handlers: dict[signal.Signals, Any] = {}
 
     def _cleanup() -> None:
         nonlocal cleaned
         if cleaned:
             return
         cleaned = True
+        if is_main_thread:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(ValueError, OSError):
+                    signal.signal(sig, signal.SIG_IGN)
         unlink_linked_paths(linked_paths)
-        if worktree_created:
-            run_git(resolved_root, "worktree", "remove", "--force", str(wt))
+        _unlink_all_links_in_tree(wt)
+        if worktree_created or wt.exists():
+            run_git(
+                resolved_root,
+                "worktree",
+                "remove",
+                "--force",
+                str(wt),
+                start_new_session=True,
+            )
         if tmp_container.exists():
+            _unlink_all_links_in_tree(tmp_container)
             shutil.rmtree(tmp_container, ignore_errors=True)
-        run_git(resolved_root, "worktree", "prune")
-
-    is_main_thread = threading.current_thread() is threading.main_thread()
-    previous_handlers: dict[signal.Signals, Any] = {}
+        run_git(resolved_root, "worktree", "prune", start_new_session=True)
 
     if is_main_thread:
         def _handle_signal(signum: int, _frame: Any) -> None:
@@ -365,7 +612,7 @@ def ephemeral_worktree(
                     conflicts=conflicts,
                 )
 
-        linked_paths = link_ignored_paths(wt, resolved_root, ignore_symlink_excludes)
+        link_ignored_paths(wt, resolved_root, ignore_symlink_excludes, out_links=linked_paths)
         yield WorktreeContext(path=wt, repo_root=resolved_root, linked_paths=tuple(linked_paths))
     finally:
         _cleanup()

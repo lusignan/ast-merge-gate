@@ -1302,7 +1302,8 @@ class TestSelectorGraph(unittest.TestCase):
             (root / "src" / "pkg" / "core.py").write_text(
                 "PI = 3.14\n"
                 "def bar_baz(x): return x + 1\n"
-                "def run(x): return x\n"
+                "class Runner:\n"
+                "    def run(self, x): return x\n"
                 "def indirect_fn(x): return x * 2\n"
                 "def conftest_target(x): return x + 9\n",
                 encoding="utf-8",
@@ -1369,7 +1370,7 @@ class TestSelectorGraph(unittest.TestCase):
             # 2. < 4-char short call boundary (.run( only, never bare `run = 2`)
             plan_short = select_tests_for_changes(
                 root,
-                {"src/pkg/core.py": ("def run(x): return x\n", "def run(x): return x + 1\n")},
+                {"src/pkg/core.py": ("class Runner:\n    def run(self, x): return x\n", "class Runner:\n    def run(self, x): return x + 1\n")},
                 cfg,
                 index=idx,
             )
@@ -2022,6 +2023,412 @@ class TestSelectorGraph(unittest.TestCase):
             )
             self.assertTrue(plan_root_cf.full_suite_triggered)
             self.assertEqual(len(plan_root_cf.selected), 5)
+
+    def test_cross_module_common_symbol_non_collision_and_new_module_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests").mkdir(parents=True)
+            (root / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+
+            # 12 unrelated sibling modules and 12 corresponding tests all defining REPO, HERE, main, _run, finish
+            for idx_num in range(12):
+                mod_src = (
+                    f"from pathlib import Path\n"
+                    f"REPO = Path(__file__).parent\n"
+                    f"HERE = 'mod_{idx_num:02d}'\n"
+                    f"def _run(val: int) -> int:\n    return val + {idx_num}\n"
+                    f"def finish(val: int) -> int:\n    return _run(val) * 2\n"
+                    f"def main() -> int:\n    return finish(1)\n"
+                )
+                (root / "src" / "pkg" / f"mod_{idx_num:02d}.py").write_text(mod_src, encoding="utf-8")
+                test_src = (
+                    f"from pathlib import Path\n"
+                    f"from pkg.mod_{idx_num:02d} import REPO, HERE, _run, finish, main\n"
+                    f"LOCAL_REPO = REPO\n"
+                    f"def test_mod_{idx_num:02d}() -> None:\n"
+                    f"    assert HERE and _run(1) >= 1 and finish(1) >= 0 and main() >= 0\n"
+                )
+                (root / "tests" / f"test_mod_{idx_num:02d}.py").write_text(test_src, encoding="utf-8")
+
+            # Add brand-new unimported script module and brand-new imported module on disk
+            new_unimported_src = (
+                "from pathlib import Path\n"
+                "REPO = Path(__file__).parent\n"
+                "HERE = 'brand_new'\n"
+                "def _run(x: int) -> int:\n    return x + 10\n"
+                "def finish(x: int) -> int:\n    return _run(x)\n"
+                "def main() -> int:\n    return finish(5)\n"
+            )
+            (root / "src" / "pkg" / "new_unimported.py").write_text(new_unimported_src, encoding="utf-8")
+
+            new_imported_src = (
+                "REPO = 'imported_new'\n"
+                "HERE = 'imported_here'\n"
+                "def _run(x: int) -> int:\n    return x + 1\n"
+                "def finish(x: int) -> int:\n    return _run(x)\n"
+                "def main() -> int:\n    return finish(2)\n"
+            )
+            (root / "src" / "pkg" / "new_imported.py").write_text(new_imported_src, encoding="utf-8")
+            (root / "tests" / "test_new_imported.py").write_text(
+                "from pkg.new_imported import main\n"
+                "def test_new_imp() -> None:\n    assert main() == 3\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            # 1. Editing REPO, HERE, _run, finish, main on mod_00 selects ONLY test_mod_00.py
+            old_m0 = (root / "src" / "pkg" / "mod_00.py").read_text(encoding="utf-8")
+            new_m0 = (
+                old_m0.replace("HERE = 'mod_00'", "HERE = 'mod_00_v2'")
+                .replace("return val + 0", "return val + 100")
+                .replace("return _run(val) * 2", "return _run(val) * 3")
+                .replace("return finish(1)", "return finish(2)")
+            )
+            plan_edit = select_tests_for_changes(
+                root,
+                {"src/pkg/mod_00.py": (old_m0, new_m0)},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_edit.full_suite_triggered)
+            self.assertEqual(plan_edit.selected, ("tests/test_mod_00.py",))
+
+            # 2. Brand-new unimported module defining REPO/HERE/main/_run/finish: 0 selections, no * fallback
+            plan_new_unimp = select_tests_for_changes(
+                root,
+                {"src/pkg/new_unimported.py": (None, new_unimported_src)},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_new_unimp.full_suite_triggered)
+            self.assertTrue(plan_new_unimp.has_semantic_source_changes)
+            self.assertEqual(plan_new_unimp.selected, ())
+
+            # 3. Brand-new imported module selects ONLY its consumer, zero collision across the 12 siblings
+            plan_new_imp = select_tests_for_changes(
+                root,
+                {"src/pkg/new_imported.py": (None, new_imported_src)},
+                cfg,
+                index=idx,
+            )
+            self.assertFalse(plan_new_imp.full_suite_triggered)
+            self.assertEqual(plan_new_imp.selected, ("tests/test_new_imported.py",))
+
+    def test_pkg_reexports_conftest_scopes_patches_and_duck_typed_compute_recall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "tests" / "sub").mkdir(parents=True)
+
+            # PEP-562 lazy __init__.py re-exports + eager sub-package re-export
+            (root / "src" / "pkg" / "__init__.py").write_text(
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                "    from .alpha import alpha_entry as alpha_entry\n"
+                "    from .beta import beta_entry as beta_entry\n"
+                "_EXPORTS = {\n"
+                "    'alpha_entry': 'alpha',\n"
+                "    'beta_entry': 'beta',\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            alpha_base = (
+                "REPO = 'alpha_repo'\n"
+                "def alpha_entry(x: int) -> int:\n    return x + 1\n"
+            )
+            beta_base = (
+                "REPO = 'beta_repo'\n"
+                "def beta_entry(x: int) -> int:\n    return x + 2\n"
+            )
+            svc_base = (
+                "SVC_FLAG = False\n"
+                "def fixture_backend() -> int:\n    return 11\n"
+                "def autouse_backend() -> int:\n    return 22\n"
+                "class Service:\n"
+                "    def run_job(self) -> int:\n        return 33\n"
+            )
+            engine_base = (
+                "class Engine:\n"
+                "    def compute(self, x: int) -> int:\n        return x * 2\n"
+            )
+            (root / "src" / "pkg" / "alpha.py").write_text(alpha_base, encoding="utf-8")
+            (root / "src" / "pkg" / "beta.py").write_text(beta_base, encoding="utf-8")
+            (root / "src" / "pkg" / "svc.py").write_text(svc_base, encoding="utf-8")
+            (root / "src" / "pkg" / "engine.py").write_text(engine_base, encoding="utf-8")
+
+            # Conftest under tests/ with top-level import feeding a custom-named non-autouse fixture
+            (root / "tests" / "conftest.py").write_text(
+                "import pytest\n"
+                "from pkg.svc import fixture_backend\n"
+                "def _wrap_backend() -> int:\n    return fixture_backend()\n"
+                "@pytest.fixture(name='custom_svc')\n"
+                "def _svc_fix() -> int:\n    return _wrap_backend()\n",
+                encoding="utf-8",
+            )
+            # Autouse conftest strictly scoped to tests/sub/
+            (root / "tests" / "sub" / "conftest.py").write_text(
+                "import pytest\n"
+                "from pkg.svc import autouse_backend\n"
+                "@pytest.fixture(autouse=True)\n"
+                "def auto_svc_setup() -> int:\n    return autouse_backend()\n",
+                encoding="utf-8",
+            )
+            # 1-hop helper calling duck-typed .compute() without importing pkg.engine
+            (root / "tests" / "helpers.py").write_text(
+                "def drive_worker(worker) -> int:\n    return worker.compute(4)\n",
+                encoding="utf-8",
+            )
+
+            # Tests
+            (root / "tests" / "test_alpha_reexport.py").write_text(
+                "from pkg import alpha_entry\n"
+                "REPO = 'local_a'\n"
+                "def test_a() -> None:\n    assert alpha_entry(1) == 2 and REPO\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_beta_reexport.py").write_text(
+                "from pkg import beta_entry\n"
+                "REPO = 'local_b'\n"
+                "def test_b() -> None:\n    assert beta_entry(1) == 3 and REPO\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_custom_fix_user.py").write_text(
+                "def test_uses_custom(custom_svc: int) -> None:\n    assert custom_svc == 11\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_patch_and_mp.py").write_text(
+                "from unittest import mock\n"
+                "def test_patches(monkeypatch) -> None:\n"
+                "    monkeypatch.setattr('pkg.svc.SVC_FLAG', True)\n"
+                "    with mock.patch('pkg.svc.Service.run_job', return_value=99):\n"
+                "        assert True\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "sub" / "test_sub_auto.py").write_text(
+                "def test_sub_item() -> None:\n    assert True\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_duck_direct.py").write_text(
+                "def test_duck_direct(worker) -> None:\n    assert worker.compute(3) == 6\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_duck_helper.py").write_text(
+                "from tests.helpers import drive_worker\n"
+                "def test_duck_helper(worker) -> None:\n    assert drive_worker(worker) == 8\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_bare_compute_unrelated.py").write_text(
+                "def compute(z: int) -> int:\n    return z\n"
+                "def test_local_compute() -> None:\n    assert compute(1) == 1\n",
+                encoding="utf-8",
+            )
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            # 1. PEP-562 lazy re-export routes alpha edit ONLY to test_alpha_reexport (not beta!)
+            plan_alpha = select_tests_for_changes(
+                root,
+                {"src/pkg/alpha.py": (alpha_base, alpha_base.replace("return x + 1", "return x + 9"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_alpha.selected, ("tests/test_alpha_reexport.py",))
+
+            # 2. Editing REPO in pkg.alpha does NOT leak into test_beta_reexport
+            plan_alpha_repo = select_tests_for_changes(
+                root,
+                {"src/pkg/alpha.py": (alpha_base, alpha_base.replace("'alpha_repo'", "'alpha_v2'"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_alpha_repo.selected, ("tests/test_alpha_reexport.py",))
+
+            # 3. Custom-named conftest fixture via private helper selects ONLY test_custom_fix_user
+            plan_fix = select_tests_for_changes(
+                root,
+                {"src/pkg/svc.py": (svc_base, svc_base.replace("return 11", "return 111"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_fix.selected, ("tests/test_custom_fix_user.py",))
+
+            # 4. Autouse fixture under tests/sub/conftest.py selects ONLY tests/sub/**
+            plan_auto = select_tests_for_changes(
+                root,
+                {"src/pkg/svc.py": (svc_base, svc_base.replace("return 22", "return 222"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_auto.selected, ("tests/sub/test_sub_auto.py",))
+
+            # 5. mock.patch and monkeypatch.setattr string targets select test_patch_and_mp
+            plan_mp = select_tests_for_changes(
+                root,
+                {"src/pkg/svc.py": (svc_base, svc_base.replace("SVC_FLAG = False", "SVC_FLAG = True"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_mp.selected, ("tests/test_patch_and_mp.py",))
+
+            plan_patch = select_tests_for_changes(
+                root,
+                {"src/pkg/svc.py": (svc_base, svc_base.replace("return 33", "return 333"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(plan_patch.selected, ("tests/test_patch_and_mp.py",))
+
+            # 6. Duck-typed .compute() recall covers direct AND 1-hop helper while excluding bare local compute()
+            plan_compute = select_tests_for_changes(
+                root,
+                {"src/pkg/engine.py": (engine_base, engine_base.replace("return x * 2", "return x * 5"))},
+                cfg,
+                index=idx,
+            )
+            self.assertEqual(
+                plan_compute.selected,
+                ("tests/test_duck_direct.py", "tests/test_duck_helper.py"),
+            )
+
+    def test_short_toplevel_function_and_class_direct_import_recall_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_base = "def run() -> int:\n    return 0\n"
+            app_base = "class App:\n    CODE = 1\n    def __init__(self) -> None:\n        self.code = 1\n"
+            orphan_base = "def run() -> int:\n    return 99\n"
+            star_cli_base = "def cli() -> int:\n    return 5\n"
+            files: dict[str, str] = {
+                "src/pkg/__init__.py": "_EXPORTS = {'run': 'runner', 'App': 'app'}\n",
+                "src/pkg/runner.py": runner_base,
+                "src/pkg/app.py": app_base,
+                "src/pkg/orphan.py": orphan_base,
+                "src/other/__init__.py": "",
+                "src/other/runner.py": "def run() -> int:\n    return 7\n",
+                "src/other/app.py": "class App:\n    CODE = 7\n",
+                "src/pkg_star/__init__.py": "from .cli import *\n",
+                "src/pkg_star/cli.py": star_cli_base,
+                "tests/helpers.py": (
+                    "from pkg.runner import run\nfrom pkg.app import App\n"
+                    "def call_runner_helper() -> int:\n    return run()\n"
+                    "def make_app_helper() -> App:\n    return App()\n"
+                ),
+                "tests/conftest.py": (
+                    "import pytest\nfrom pkg.runner import run\n"
+                    "@pytest.fixture\ndef runner_val() -> int:\n    return run()\n"
+                ),
+                "tests/test_runner.py": "from pkg.runner import run\ndef test_direct_run() -> None:\n    assert run() == 0\n",
+                "tests/test_runner_qual.py": "import pkg.runner\ndef test_qual_run() -> None:\n    assert pkg.runner.run() == 0\n",
+                "tests/test_runner_alias.py": "import pkg.runner as r\ndef test_alias_run() -> None:\n    assert r.run() == 0\n",
+                "tests/test_runner_patch.py": "from unittest import mock\ndef test_patch_run() -> None:\n    with mock.patch('pkg.runner.run', return_value=1):\n        assert True\n",
+                "tests/test_runner_reexport.py": "from pkg import run\ndef test_reexport_run() -> None:\n    assert run() == 0\n",
+                "tests/test_runner_helper.py": "from tests.helpers import call_runner_helper\ndef test_h_run() -> None:\n    assert call_runner_helper() == 0\n",
+                "tests/test_runner_fixture.py": "def test_cf_run(runner_val: int) -> None:\n    assert runner_val == 0\n",
+                "tests/test_app.py": "from pkg.app import App\ndef test_direct_app() -> None:\n    assert App().code == 1\n",
+                "tests/test_app_reexport.py": "from pkg import App\ndef test_reexport_app() -> None:\n    assert App().code == 1\n",
+                "tests/test_other_runner.py": "from other.runner import run\ndef test_other_run() -> None:\n    assert run() == 7\n",
+                "tests/test_other_app.py": "from other.app import App\ndef test_other_app() -> None:\n    assert App.CODE == 7\n",
+                "tests/test_star_cli.py": "from pkg_star import cli\ndef test_star_cli() -> None:\n    assert cli() == 5\n",
+            }
+            for i in range(10):
+                files[f"tests/test_subproc_{i:02d}.py"] = (
+                    f"import subprocess\ndef test_sp_{i:02d}() -> None:\n    subprocess.run(['echo', 'ok'], check=False)\n"
+                )
+            for i in range(2):
+                files[f"tests/test_unrelated_obj_{i:02d}.py"] = f"def test_obj_{i:02d}(obj) -> None:\n    assert obj.run(1) == 1\n"
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            self.assertEqual(
+                changed_symbols(runner_base, runner_base.replace("return 0", "return 1"), file_path="src/pkg/runner.py"),
+                {"run", "runner.run"},
+            )
+            self.assertEqual(
+                changed_symbols(app_base, app_base.replace("CODE = 1", "CODE = 2"), file_path="src/pkg/app.py"),
+                {"App", "app.App"},
+            )
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+
+            plan_run = select_tests_for_changes(
+                root, {"src/pkg/runner.py": (runner_base, runner_base.replace("return 0", "return 1"))}, cfg, index=idx
+            )
+            self.assertFalse(plan_run.full_suite_triggered)
+            self.assertEqual(
+                plan_run.selected,
+                (
+                    "tests/test_runner.py",
+                    "tests/test_runner_alias.py",
+                    "tests/test_runner_fixture.py",
+                    "tests/test_runner_helper.py",
+                    "tests/test_runner_patch.py",
+                    "tests/test_runner_qual.py",
+                    "tests/test_runner_reexport.py",
+                ),
+            )
+            plan_app = select_tests_for_changes(
+                root, {"src/pkg/app.py": (app_base, app_base.replace("CODE = 1", "CODE = 2"))}, cfg, index=idx
+            )
+            self.assertFalse(plan_app.full_suite_triggered)
+            self.assertEqual(
+                plan_app.selected,
+                ("tests/test_app.py", "tests/test_app_reexport.py", "tests/test_runner_helper.py"),
+            )
+            plan_star = select_tests_for_changes(
+                root, {"src/pkg_star/cli.py": (star_cli_base, star_cli_base.replace("return 5", "return 6"))}, cfg, index=idx
+            )
+            self.assertFalse(plan_star.full_suite_triggered)
+            self.assertEqual(plan_star.selected, ("tests/test_star_cli.py",))
+            plan_orphan = select_tests_for_changes(
+                root, {"src/pkg/orphan.py": (orphan_base, orphan_base.replace("return 99", "return 100"))}, cfg, index=idx
+            )
+            self.assertTrue(plan_orphan.full_suite_triggered)
+            self.assertEqual(len(plan_orphan.selected), 24)
+
+    def test_pkg_reexports_skips_type_checking_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            type_only_base = "def type_sym(x: int) -> int:\n    return x + 1\n"
+            runtime_else_base = "def runtime_sym(x: int) -> int:\n    return x + 4\n"
+            files = {
+                "src/pkg/__init__.py": (
+                    "import typing\nfrom typing import TYPE_CHECKING\n"
+                    "if TYPE_CHECKING:\n    from .type_only import type_sym\n    from .star_only import *\n"
+                    "if typing.TYPE_CHECKING:\n    from .typing_only import typing_sym\n"
+                    "else:\n    from .runtime_else import runtime_sym\n"
+                ),
+                "src/pkg/type_only.py": type_only_base,
+                "src/pkg/star_only.py": "def star_sym(x: int) -> int:\n    return x + 2\n",
+                "src/pkg/typing_only.py": "def typing_sym(x: int) -> int:\n    return x + 3\n",
+                "src/pkg/runtime_else.py": runtime_else_base,
+                "tests/test_runtime_reexport.py": "from pkg import runtime_sym\ndef test_rt() -> None:\n    assert runtime_sym(1) == 5\n",
+                "tests/test_type_direct.py": "from pkg.type_only import type_sym\ndef test_td() -> None:\n    assert type_sym(1) == 2\n",
+            }
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            cfg = MergeGateConfig()
+            idx = SelectorIndex.build(root, cfg)
+            self.assertNotIn("pkg.type_sym", idx.pkg_reexports)
+            self.assertNotIn("pkg.*", idx.pkg_reexports)
+            self.assertNotIn("pkg.typing_sym", idx.pkg_reexports)
+            self.assertEqual(idx.pkg_reexports.get("pkg.runtime_sym"), frozenset({"pkg.runtime_else"}))
+
+            plan_type = select_tests_for_changes(
+                root, {"src/pkg/type_only.py": (type_only_base, type_only_base.replace("x + 1", "x + 10"))}, cfg, index=idx
+            )
+            self.assertEqual(plan_type.selected, ("tests/test_type_direct.py",))
+            plan_rt = select_tests_for_changes(
+                root, {"src/pkg/runtime_else.py": (runtime_else_base, runtime_else_base.replace("x + 4", "x + 40"))}, cfg, index=idx
+            )
+            self.assertEqual(plan_rt.selected, ("tests/test_runtime_reexport.py",))
 
 
 if __name__ == "__main__":

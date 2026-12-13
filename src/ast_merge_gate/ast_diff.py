@@ -8,6 +8,7 @@ import re
 import tokenize
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .config import (
@@ -80,48 +81,90 @@ def _collect_target_names(target: ast.AST) -> list[str]:
     return names
 
 
+@dataclass(frozen=True)
+class ScopedSymbolDiff:
+    """Structurally changed symbols partitioned into module-scoped vs class/method scopes."""
+
+    all_symbols: frozenset[str]
+    is_new_module: bool
+    module_scoped_symbols: frozenset[str]
+    class_and_method_symbols: frozenset[str]
+    class_symbols: frozenset[str] = frozenset()
+
+
 def _add_unit(units: dict[str, list[str]], key: str, digest: str) -> None:
     units[key].append(digest)
 
 
 def _extract_nested_from_function(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    units: dict[str, list[str]],
+    module_units: dict[str, list[str]],
+    class_units: dict[str, list[str]],
     *,
     class_chain: str | None,
+    class_name_units: dict[str, list[str]] | None = None,
 ) -> None:
     for stmt in func_node.body:
-        _walk_nested_stmt(stmt, units, class_chain=class_chain)
+        _walk_nested_stmt(
+            stmt,
+            module_units,
+            class_units,
+            class_chain=class_chain,
+            class_name_units=class_name_units,
+        )
 
 
 def _walk_nested_stmt(
     stmt: ast.stmt,
-    units: dict[str, list[str]],
+    module_units: dict[str, list[str]],
+    class_units: dict[str, list[str]],
     *,
     class_chain: str | None,
+    class_name_units: dict[str, list[str]] | None = None,
 ) -> None:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         fn_dump = ast.dump(stmt, include_attributes=False)
         if class_chain is None:
-            _add_unit(units, stmt.name, fn_dump)
+            _add_unit(module_units, stmt.name, fn_dump)
         else:
-            _add_unit(units, f"{class_chain}.{stmt.name}", fn_dump)
+            _add_unit(class_units, f"{class_chain}.{stmt.name}", fn_dump)
             if not _is_dunder(stmt.name):
-                _add_unit(units, stmt.name, fn_dump)
-        _extract_nested_from_function(stmt, units, class_chain=None)
+                _add_unit(class_units, stmt.name, fn_dump)
+        _extract_nested_from_function(
+            stmt,
+            module_units,
+            class_units,
+            class_chain=None,
+            class_name_units=class_name_units,
+        )
     elif isinstance(stmt, ast.ClassDef):
-        _process_class(stmt, units, parent_chain=class_chain)
+        _process_class(
+            stmt,
+            module_units,
+            class_units,
+            parent_chain=class_chain,
+            class_name_units=class_name_units,
+        )
     else:
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.stmt):
-                _walk_nested_stmt(child, units, class_chain=class_chain)
+                _walk_nested_stmt(
+                    child,
+                    module_units,
+                    class_units,
+                    class_chain=class_chain,
+                    class_name_units=class_name_units,
+                )
 
 
 def _process_class(
     cls_node: ast.ClassDef,
-    units: dict[str, list[str]],
+    module_units: dict[str, list[str]],
+    class_units: dict[str, list[str]],
     *,
     parent_chain: str | None,
+    module_stem: str | None = None,
+    class_name_units: dict[str, list[str]] | None = None,
 ) -> None:
     chain = f"{parent_chain}.{cls_node.name}" if parent_chain else cls_node.name
     header_parts: list[str] = [
@@ -139,25 +182,57 @@ def _process_class(
     for stmt in cls_node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn_dump = ast.dump(stmt, include_attributes=False)
-            _add_unit(units, f"{chain}.{stmt.name}", fn_dump)
+            _add_unit(class_units, f"{chain}.{stmt.name}", fn_dump)
             if _is_dunder(stmt.name):
                 header_parts.append(f"dunder:{stmt.name}={fn_dump}")
             else:
-                _add_unit(units, stmt.name, fn_dump)
-            _extract_nested_from_function(stmt, units, class_chain=None)
+                _add_unit(class_units, stmt.name, fn_dump)
+            _extract_nested_from_function(
+                stmt,
+                module_units,
+                class_units,
+                class_chain=None,
+                class_name_units=class_name_units,
+            )
         elif isinstance(stmt, ast.ClassDef):
             header_parts.append(f"nested_class:{stmt.name}")
-            _process_class(stmt, units, parent_chain=chain)
+            _process_class(
+                stmt,
+                module_units,
+                class_units,
+                parent_chain=chain,
+                class_name_units=class_name_units,
+            )
         else:
             header_parts.append("stmt:" + ast.dump(stmt, include_attributes=False))
             for child in ast.iter_child_nodes(stmt):
                 if isinstance(child, ast.stmt):
-                    _walk_nested_stmt(child, units, class_chain=chain)
+                    _walk_nested_stmt(
+                        child,
+                        module_units,
+                        class_units,
+                        class_chain=chain,
+                        class_name_units=class_name_units,
+                    )
 
     cls_digest = "\n".join(header_parts)
-    _add_unit(units, chain, cls_digest)
+    _add_unit(class_units, chain, cls_digest)
+    if class_name_units is not None:
+        _add_unit(class_name_units, chain, cls_digest)
+    if (
+        parent_chain is None
+        and module_stem
+        and len(cls_node.name) < 4
+        and not _is_dunder(cls_node.name)
+    ):
+        stem_cls = f"{module_stem}.{cls_node.name}"
+        _add_unit(class_units, stem_cls, cls_digest)
+        if class_name_units is not None:
+            _add_unit(class_name_units, stem_cls, cls_digest)
     if parent_chain is not None:
-        _add_unit(units, cls_node.name, cls_digest)
+        _add_unit(class_units, cls_node.name, cls_digest)
+        if class_name_units is not None:
+            _add_unit(class_name_units, cls_node.name, cls_digest)
 
 
 def _record_module_constant(
@@ -177,32 +252,61 @@ def _record_module_constant(
 
 def _process_module_stmt(
     stmt: ast.stmt,
-    units: dict[str, list[str]],
+    module_units: dict[str, list[str]],
+    class_units: dict[str, list[str]],
     *,
     module_stem: str | None,
+    class_name_units: dict[str, list[str]] | None = None,
 ) -> None:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         fn_dump = ast.dump(stmt, include_attributes=False)
-        _add_unit(units, stmt.name, fn_dump)
-        _extract_nested_from_function(stmt, units, class_chain=None)
+        _add_unit(module_units, stmt.name, fn_dump)
+        if module_stem and len(stmt.name) < 4 and not _is_dunder(stmt.name):
+            _add_unit(module_units, f"{module_stem}.{stmt.name}", fn_dump)
+        _extract_nested_from_function(
+            stmt,
+            module_units,
+            class_units,
+            class_chain=None,
+            class_name_units=class_name_units,
+        )
     elif isinstance(stmt, ast.ClassDef):
-        _process_class(stmt, units, parent_chain=None)
+        _process_class(
+            stmt,
+            module_units,
+            class_units,
+            parent_chain=None,
+            module_stem=module_stem,
+            class_name_units=class_name_units,
+        )
     elif isinstance(stmt, ast.Assign):
         stmt_dump = ast.dump(stmt, include_attributes=False)
         for target in stmt.targets:
             for name in _collect_target_names(target):
-                _record_module_constant(name, stmt_dump, units, module_stem=module_stem)
+                _record_module_constant(name, stmt_dump, module_units, module_stem=module_stem)
     elif isinstance(stmt, ast.AnnAssign):
         stmt_dump = ast.dump(stmt, include_attributes=False)
         for name in _collect_target_names(stmt.target):
-            _record_module_constant(name, stmt_dump, units, module_stem=module_stem)
+            _record_module_constant(name, stmt_dump, module_units, module_stem=module_stem)
     elif isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.stmt):
-                _process_module_stmt(child, units, module_stem=module_stem)
+                _process_module_stmt(
+                    child,
+                    module_units,
+                    class_units,
+                    module_stem=module_stem,
+                    class_name_units=class_name_units,
+                )
             elif isinstance(child, ast.ExceptHandler):
                 for handler_stmt in child.body:
-                    _process_module_stmt(handler_stmt, units, module_stem=module_stem)
+                    _process_module_stmt(
+                        handler_stmt,
+                        module_units,
+                        class_units,
+                        module_stem=module_stem,
+                        class_name_units=class_name_units,
+                    )
 
 
 def extract_units(src: str, *, module_stem: str | None = None) -> dict[str, str]:
@@ -211,8 +315,34 @@ def extract_units(src: str, *, module_stem: str | None = None) -> dict[str, str]
     _strip_docstrings(tree)
     units: dict[str, list[str]] = defaultdict(list)
     for stmt in tree.body:
-        _process_module_stmt(stmt, units, module_stem=module_stem)
+        _process_module_stmt(stmt, units, units, module_stem=module_stem)
     return {key: "\n".join(parts) for key, parts in units.items()}
+
+
+def _extract_scoped_units(
+    src: str,
+    *,
+    module_stem: str | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Parse ``src`` and return separate canonical digests for module, class/method, and class-name symbols."""
+    tree = ast.parse(src)
+    _strip_docstrings(tree)
+    module_units: dict[str, list[str]] = defaultdict(list)
+    class_units: dict[str, list[str]] = defaultdict(list)
+    class_name_units: dict[str, list[str]] = defaultdict(list)
+    for stmt in tree.body:
+        _process_module_stmt(
+            stmt,
+            module_units,
+            class_units,
+            module_stem=module_stem,
+            class_name_units=class_name_units,
+        )
+    return (
+        {key: "\n".join(parts) for key, parts in module_units.items()},
+        {key: "\n".join(parts) for key, parts in class_units.items()},
+        {key: "\n".join(parts) for key, parts in class_name_units.items()},
+    )
 
 
 def module_stem_for_path(file_path: str | None) -> str | None:
@@ -229,6 +359,63 @@ def module_stem_for_path(file_path: str | None) -> str | None:
     return stem
 
 
+def changed_symbols_detailed(
+    old_src: str | None,
+    new_src: str | None,
+    *,
+    file_path: str | None = None,
+) -> ScopedSymbolDiff:
+    """Return structurally changed symbols partitioned by module vs class/method scope.
+
+    Fails closed with ``all_symbols={"*"}`` if either version cannot be parsed as valid Python.
+    """
+    is_new_module = old_src is None
+    stem = module_stem_for_path(file_path)
+    try:
+        old_mod, old_cls, old_cls_names = (
+            _extract_scoped_units(old_src, module_stem=stem)
+            if old_src is not None
+            else ({}, {}, {})
+        )
+        new_mod, new_cls, new_cls_names = (
+            _extract_scoped_units(new_src, module_stem=stem)
+            if new_src is not None
+            else ({}, {}, {})
+        )
+    except (SyntaxError, ValueError):
+        star = frozenset({"*"})
+        return ScopedSymbolDiff(
+            all_symbols=star,
+            is_new_module=is_new_module,
+            module_scoped_symbols=star,
+            class_and_method_symbols=frozenset(),
+            class_symbols=frozenset(),
+        )
+
+    mod_diff = {
+        key for key in (set(old_mod) | set(new_mod)) if old_mod.get(key) != new_mod.get(key)
+    }
+    cls_diff = {
+        key for key in (set(old_cls) | set(new_cls)) if old_cls.get(key) != new_cls.get(key)
+    }
+    cls_name_diff = {
+        key
+        for key in (set(old_cls_names) | set(new_cls_names))
+        if old_cls_names.get(key) != new_cls_names.get(key)
+    }
+    if old_src is not None and new_src is None and stem and len(stem) >= 4:
+        mod_diff.add(stem)
+
+    all_diff = frozenset(mod_diff | cls_diff)
+    return ScopedSymbolDiff(
+        all_symbols=all_diff,
+        is_new_module=is_new_module,
+        module_scoped_symbols=frozenset(mod_diff),
+        class_and_method_symbols=frozenset(cls_diff),
+        class_symbols=frozenset(cls_name_diff),
+    )
+
+
 def changed_symbols(
     old_src: str | None,
     new_src: str | None,
@@ -239,17 +426,7 @@ def changed_symbols(
 
     Returns ``{"*"}`` (fail closed) if either version cannot be parsed as valid Python.
     """
-    stem = module_stem_for_path(file_path)
-    try:
-        old_units = extract_units(old_src, module_stem=stem) if old_src is not None else {}
-        new_units = extract_units(new_src, module_stem=stem) if new_src is not None else {}
-    except (SyntaxError, ValueError):
-        return {"*"}
-
-    diff = {key for key in (set(old_units) | set(new_units)) if old_units.get(key) != new_units.get(key)}
-    if old_src is not None and new_src is None and stem and len(stem) >= 4:
-        diff.add(stem)
-    return diff
+    return set(changed_symbols_detailed(old_src, new_src, file_path=file_path).all_symbols)
 
 
 def has_semantic_ast_change(old_src: str | None, new_src: str | None) -> bool:

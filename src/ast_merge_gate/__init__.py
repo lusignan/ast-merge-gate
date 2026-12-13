@@ -24,7 +24,13 @@ if TYPE_CHECKING:
         split_compound_shell_commands as split_compound_shell_commands,
     )
     from .ast_diff import (
+        ScopedSymbolDiff as ScopedSymbolDiff,
+    )
+    from .ast_diff import (
         changed_symbols as changed_symbols,
+    )
+    from .ast_diff import (
+        changed_symbols_detailed as changed_symbols_detailed,
     )
     from .ast_diff import (
         check_loc_delta_budget as check_loc_delta_budget,
@@ -177,6 +183,9 @@ if TYPE_CHECKING:
         read_git_blob as read_git_blob,
     )
     from .worktree import (
+        reap_stale_worktrees as reap_stale_worktrees,
+    )
+    from .worktree import (
         resolve_commit_sha as resolve_commit_sha,
     )
     from .worktree import (
@@ -189,7 +198,7 @@ if TYPE_CHECKING:
         unlink_linked_paths as unlink_linked_paths,
     )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 _EXPORTS: dict[str, str] = {
     "GuardDecision": "adapters",
@@ -198,7 +207,9 @@ _EXPORTS: dict[str, str] = {
     "evaluate_shell_command": "adapters",
     "format_hook_response": "adapters",
     "split_compound_shell_commands": "adapters",
+    "ScopedSymbolDiff": "ast_diff",
     "changed_symbols": "ast_diff",
+    "changed_symbols_detailed": "ast_diff",
     "check_loc_delta_budget": "ast_diff",
     "detect_test_integrity_exploits": "ast_diff",
     "extract_units": "ast_diff",
@@ -249,6 +260,7 @@ _EXPORTS: dict[str, str] = {
     "link_ignored_paths": "worktree",
     "list_changed_files": "worktree",
     "read_git_blob": "worktree",
+    "reap_stale_worktrees": "worktree",
     "resolve_commit_sha": "worktree",
     "resolve_repo_root": "worktree",
     "run_git": "worktree",
@@ -267,6 +279,7 @@ __all__ = [
     "MergeConflictError",
     "MergeGateConfig",
     "RuledFailingEntry",
+    "ScopedSymbolDiff",
     "SelectionPlan",
     "SelectorIndex",
     "TestFileResult",
@@ -277,6 +290,7 @@ __all__ = [
     "baseline_compare",
     "build_test_env",
     "changed_symbols",
+    "changed_symbols_detailed",
     "check_active_drivers",
     "check_loc_delta_budget",
     "collect_file_diffs",
@@ -307,6 +321,7 @@ __all__ = [
     "normalize_posix_rel",
     "parse_pyproject_toml_fallback",
     "read_git_blob",
+    "reap_stale_worktrees",
     "resolve_commit_sha",
     "resolve_contained_path",
     "resolve_repo_root",

@@ -2,11 +2,11 @@
   <a href="#readme"><img alt="ast-merge-gate" src="assets/logo.svg" height="96"></a>
 </p>
 
-Merging agent-authored branches usually breaks at one of two extremes: running an entire test suite on every small edit stalls velocity, while ad-hoc in-place testing mutates the main checkout and misses weakened test assertions (`atol`/`rtol` loosening, `sys.exit(0)`, or silent skips). **`ast-merge-gate`** is a zero-dependency Python 3.9+ stdlib merge gate that diffs Python ASTs to run only impacted tests, blocks test-assertion tampering, and validates candidate merges inside ephemeral detached `git worktree` checkouts at **`1.225 ms` warm selection p50** and **`0` LLM tokens**.
+Merging agent-authored branches breaks at two extremes. Running a full test suite on every small edit stalls velocity, while ad-hoc in-place testing mutates the main checkout and misses weakened test assertions (`atol` or `rtol` loosening, `sys.exit(0)`, or silent skips). **`ast-merge-gate`** is a zero-dependency Python 3.9+ standard-library merge gate that diffs Python Abstract Syntax Trees (ASTs) to select affected tests, blocks test-assertion tampering, and validates candidate merges inside ephemeral detached `git worktree` checkouts at **`2.227 ms` warm 3-module selection p50** and **`0` Large Language Model (LLM) tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/ast-merge-gate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/ast-merge-gate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#quickstart--hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Antigravity | Gemini CLI"></a>
+  <a href="#quickstart--hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Google%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Google Antigravity | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
@@ -14,50 +14,56 @@ Merging agent-authored branches usually breaks at one of two extremes: running a
 
 ---
 
-## Benchmarks & Runtime Overhead
+## Benchmarks & runtime overhead
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, synthetic 200-module / 300-test / 1-helper repository)** via `PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0` (`49` unit tests, `8,486` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**):
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0` for `ast-merge-gate v0.2.1` (`10,248` lines of code (LOC) across `9` Python modules in `src/ast_merge_gate/`, `56` unit tests, `mypy --strict`, **`0` LLM tokens**):
 
-| Scenario | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Max (ms) |
-|---|---:|---:|---:|---:|---:|
-| Cold AST index + test selection (3 modules) | 25 | 33.088 | 33.717 | 33.837 | 33.863 |
-| Warm AST diff + test selection (3 modules) | 50 | 1.225 | 1.299 | 1.334 | 1.337 |
-| Docstring-only edit (0 tests run) | 50 | 0.536 | 0.556 | 0.575 | 0.583 |
+| Scenario | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|
+| Cold repository index and AST selection (3 modules) | 25 | 80.814 | 108.333 | 110.139 |
+| Warm AST diff and symbol selection (3 modules) | 50 | 2.227 | 2.260 | 2.354 |
+| Warm docstring edit no-op (1 module) | 50 | 0.961 | 1.137 | 1.252 |
 
-Pure comment and docstring-only edits resolve in **`0.536 ms` p50** and trigger `0` test runs, while semantic edits resolve impacted tests (including `unittest.mock.patch` and `monkeypatch.setattr` string targets) in **`1.225 ms` p50**.
+*Synthetic benchmark repository: 200 Python modules, 300 test files, and 1 shared helper module on Python 3.14.3 (`Darwin arm64`). Latencies measure wall-clock time in milliseconds with garbage collection paused around timed loops.*
 
-### Outcome Benchmark: Per-Category Fault, Exploit & Skip Matrix
+Pure comment and docstring edits resolve in **`0.961 ms` p50** and run `0` tests. Semantic edits resolve affected tests across direct imports, intra-repo package re-exports, 1-hop test helpers, `conftest.py` fixtures, and `unittest.mock.patch` or `monkeypatch.setattr` targets in **`2.227 ms` p50**.
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, synthetic 60-module / 20-helper / 60-test git repository)** via `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --assert-recall 1.0 --assert-exploit-recall 1.0 --assert-min-reduction 0.80` across 100 deterministic commits (`25` non-semantic README/comment/docstring/whitespace edits, `45` direct leaf symbol regressions, `20` 1-hop helper transitive regressions, `7` fake-green test-tampering commits, and `3` `pyproject.toml` config triggers):
+### Outcome benchmark: fault, exploit, and skip matrix
 
-| Change Category | Commits | Full Test Suite (60 tests/commit) | Naive Filename Matcher (`mod_X.py -> test_mod_X.py`) | `ast-merge-gate` (AST + 1-hop helper + exploit scan) |
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --assert-recall 1.0 --assert-exploit-recall 1.0 --assert-min-reduction 0.80` across 100 deterministic commits:
+
+| Change Category | Commits | Full Test Suite (60 tests per commit) | Naive Filename Matcher (`mod_X.py -> test_mod_X.py`) | `ast-merge-gate` (AST, 1-hop helper, and exploit scan) |
 |---|---:|---|---|---|
-| Non-semantic edits (docs, comments, docstrings, whitespace) | 25 | 1,500 runs (`0/25` skipped) | 20 wasted runs (`5/25` skipped) | **`0` runs (`25/25` skipped, `100.0%`)** |
-| Direct symbol regressions (`mod_00..mod_39`) | 45 | `45/45` (`100.0%`; 2,700 runs) | `45/45` (`100.0%`; 45 runs) | **`45/45` (`100.0%`; 45 runs)** |
-| 1-hop test-helper regressions (`mod_40..59 -> helper_k -> test_flow_k`) | 20 | `20/20` (`100.0%`; 1,200 runs) | `0/20` (`0.0%`, `20` escaped; 0 runs) | **`20/20` (`100.0%`; 20 runs)** |
-| Fake-green test-tampering exploits (verified exit `0` under `unittest`) | 7 | `0/7` (`0.0%`; 420 runs) | `0/7` (`0.0%`; 7 runs) | **`7/7` (`100.0%`, `0` false positives; 7 runs)** |
-| Config / build full-suite triggers (`pyproject.toml`) | 3 | `3/3` (`100.0%`; 180 runs) | `0/3` (`0.0%`; 0 runs) | **`3/3` (`100.0%` fail-closed; 180 runs)** |
+| Non-semantic edits (docs, comments, docstrings, whitespace) | 25 | 1,500 runs (`0/25` skipped) | 20 wasted runs (`5/25` skipped) | **`0` runs (`25/25` skipped, `100.0%`, `0` false blocks)** |
+| Direct symbol regressions (`mod_00..mod_39`) | 45 | `45/45` (`100.0%`, 2,700 runs) | `45/45` (`100.0%`, 45 runs) | **`45/45` (`100.0%`, 45 runs)** |
+| 1-hop test-helper regressions (`mod_40..59 -> helper_k -> test_flow_k`) | 20 | `20/20` (`100.0%`, 1,200 runs) | `0/20` (`0.0%`, `20` escaped, 0 runs) | **`20/20` (`100.0%`, 20 runs)** |
+| Fake-green test-tampering exploits (verified exit `0` under `unittest`) | 7 | `0/7` (`0.0%`, 420 runs) | `0/7` (`0.0%`, 7 runs) | **`7/7` (`100.0%`, `0/93` false positives, 7 runs)** |
+| Configuration and build full-suite triggers (`pyproject.toml`) | 3 | `3/3` (`100.0%`, 180 runs) | `0/3` (`0.0%`, 0 runs) | **`3/3` (`100.0%` fail-closed, 180 runs)** |
 
-Broken out by change class, `ast-merge-gate` runs **`0` tests** on all `25` non-semantic commits, catches **`45/45` (`100.0%`)** direct regressions and **`20/20` (`100.0%`)** 1-hop helper regressions (versus **`0/20`** for naive filename matching, which allows all `20` helper breaks to merge undetected), triggers fail-closed full-suite runs on **`3/3`** `pyproject.toml` edits, and blocks **`7/7` (`100.0%`)** fake-green test-tampering commits (`3` `sys.exit(0)` / `os._exit(0)`, `2` unconditional `def __eq__: return True`, `2` loosened `atol=1e-6 -> 1e-1`) with **`0/93` false positives** at **`1,094.21 ms`** total overhead (`127.21 ms` index + AST selection; `967.00 ms` git-backed AST exploit scan; `0` LLM tokens).
+*Synthetic Git repository: 60 source modules, 20 helper modules, and 60 test files on Python 3.14.3 (`Darwin arm64`), totaling 6,000 possible full-suite test-file runs across 100 commits.*
 
-**Scope boundary:** Static AST resolution covers direct symbol imports and 1-hop test helpers (deeper `>= 2`-hop indirect chains or dynamic `getattr`/registry dispatch should be pinned via `always_run` or `full_suite_trigger_globs`).
+Across all 100 commits, `ast-merge-gate` achieves a **`95.80%` test-run reduction** (`252` runs versus `6,000` full-suite runs) at **`2,317.32 ms`** total overhead (`23.17 ms` mean per commit: `256.41 ms` index and AST selection, `2,060.91 ms` Git-backed AST exploit scan, `0` LLM tokens). It skips all `25/25` non-semantic commits with `0` false blocks, catches **`45/45` (`100.0%`)** direct regressions and **`20/20` (`100.0%`)** 1-hop helper regressions (naive filename matching catches `0/20`), runs the full suite on **`3/3`** `pyproject.toml` changes, and blocks **`7/7` (`100.0%`)** fake-green exploits (`3` `sys.exit(0)` or `os._exit(0)` calls, `2` unconditional `def __eq__: return True` definitions, and `2` loosened `atol` tolerances from `1e-6` to `1e-1`) with **`0/93` false positives**.
 
-### Real Git-History Replay (Open-Source Commit Streams)
+**Scope boundary:** Static AST resolution covers direct symbol imports, intra-repo package `__init__.py` re-exports, directory-scoped `conftest.py` fixtures, and 1-hop test helpers. Pin deeper `>= 2`-hop indirect chains or dynamic `getattr` and registry dispatch with `always_run` or `full_suite_trigger_globs`.
 
-Replayed read-only across real consecutive `parent->child` commits on `HEAD` (`git diff-tree` + `git cat-file --batch`, zero working-tree mutation) and reproducible on any git checkout via `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo`:
+### Real git history replay
 
-| Repository (Commit Range) | Commit Transitions | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Partial-Suite Code Commits | Fail-Closed Full-Suite Commits |
+Replayed across real consecutive `parent -> child` commits on `HEAD` using `git diff-tree` and `git cat-file --batch` without modifying the working tree. Reproduce on any Git checkout with `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo`:
+
+| Repository (Commit Range) | Commit Transitions | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Strict-Subset Code Commits | Fail-Closed Full-Suite Commits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..d88a358`, `26` commits) | 25 | 10 | 250 | **162** | **35.2%** | 7 | 2 | 16 (`9` config/trigger, `7` transitive import traversal) |
-| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..37e9d80`, `10` commits) | 9 | 5 | 45 | **30** | **33.3%** | 3 | 0 | 6 (`4` config/trigger, `2` transitive import traversal) |
+| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..5794162`, `37` commits) | 36 | 12 | 432 | **232** | **46.3%** | 11 | 13 | 12 (`12` config/trigger, `0` full-reach surprises) |
+| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..7190740`, `13` commits) | 12 | 5 | 60 | **34** | **43.3%** | 5 | 1 | 6 (`4` config/trigger, `2` full-reach) |
 
-On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (at `d88a358`: `10` test modules, `171` cases), read-only replay across all `25` consecutive commit transitions completes in **`1,386.27 ms`** (`148.06 ms` index build; `864.24 ms` AST selection; `0` LLM tokens), cutting test-file executions by **`35.2%`** (`162` vs. `250`) while skipping `100%` of tests on `7` doc/asset commits, running surgical subsets on `2` code commits, and failing closed to the full suite on all `9` config/trigger commits plus `7` transitive import traversal commits (where changed symbols reach every test file). On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate), replay across all `9` commit transitions completes in **`356.93 ms`**, cutting test-file executions by **`33.3%`** (`30` vs. `45`).
+*Non-mutating commit-stream replay on Python 3.14.3 (`Darwin arm64`) counting selected test-file executions against full-suite runs (`transitions x test files`).*
+
+On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`37` commits, `36` transitions, `12` test files), import-scoped symbol propagation cuts test-file executions by **`46.3%`** (`232` versus `432`), skipping `11` non-semantic commits, running strict subsets on `13` code commits, and producing **`0` full-reach surprises**. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`13` commits, `12` transitions, `5` test files), replay cuts test-file executions by **`43.3%`** (`34` versus `60`) with `5` zero-test skips.
 
 ---
 
-## Quickstart & Hook Setup
+## Quickstart & hook setup
 
-### 1. Install (Editable or Direct Module Execution)
+### 1. Install from source
 
 ```bash
 git clone https://github.com/lusignan/ast-merge-gate.git && cd ast-merge-gate
@@ -67,10 +73,10 @@ pip install -e .   # zero external runtime dependencies
 PYTHONPATH=src python3 -m ast_merge_gate --help
 ```
 
-### 2. Common CLI Commands
+### 2. Common CLI commands
 
 ```bash
-# 1. Preview selected tests and triggering reasons for a branch (read-only, no receipt)
+# 1. Preview selected tests and triggering reasons for a branch (no checkout mutation, no receipt)
 ast-merge-gate feature/parser-fix --list --json
 
 # 2. Run isolated trial-merge gate in an ephemeral detached worktree
@@ -93,17 +99,17 @@ ast-merge-gate feature/parser-fix --max-loc-delta 100
 ast-merge-gate feature/parser-fix --no-exploit-check
 ```
 
-### 3. Exit Codes
+### 3. Exit codes
 
 | Exit Code | Status | Meaning |
 |---|---|---|
-| `0` | `PASS` / `LIST` | All selected tests passed (or `--list` succeeded). Writes atomic `PASS` receipt on real runs. |
+| `0` | `PASS` / `LIST` | All selected tests passed (or `--list` succeeded). Writes an atomic `PASS` receipt on real runs. |
 | `1` | `FAIL` | Test failure, subprocess timeout, newly introduced skip (`NEW SKIP`), AST test-integrity exploit (`TEST EXPLOIT`), `max_loc_delta` budget breach, expired `ruled_failing`, or missing `always_run` path. |
-| `2` | `REFUSED` | Merge conflict, active repository driver process, available RAM below `min_free_ram_gb`, or invalid CLI/git revision. |
+| `2` | `REFUSED` | Merge conflict, active repository driver process, available RAM below `min_free_ram_gb`, or invalid Command-Line Interface (CLI) / Git revision. |
 
-### 4. Register Hook Guard in Claude Code, Google Antigravity & Gemini CLI
+### 4. Register the hook guard
 
-Enable receipt enforcement in your target repository's `.agents/merge-gate.json` (or `[tool.ast-merge-gate]`):
+Configure receipt enforcement for **Claude Code**, **Google Antigravity**, and **Gemini CLI** by enabling `enforce_hook_before_merge` in your target repository's `.agents/merge-gate.json` (or `[tool.ast-merge-gate]`):
 
 ```json
 {
@@ -151,13 +157,13 @@ Enable receipt enforcement in your target repository's `.agents/merge-gate.json`
   }
   ```
 
-`hooks/merge_gate_hook.py` imports only `ast_merge_gate.adapters` and short-circuits immediately when `"merge"` is absent from the command string. Safe flags (`git merge --no-commit`, `--abort`, `--quit`, `--continue`, `--help`) pass through; real `git merge <branch>` calls (including compound `cd ... && git merge` or `git -C ... merge` chains canonicalized via `posixpath.normpath`) are blocked until `.agents/state/merge_gate_receipt.json` carries `status == "PASS"` matching both `HEAD` and `<branch>^{commit}`. Gemini CLI receives `{}` on allow and `{"decision": "deny", "reason": "..."}` on deny.
+`hooks/merge_gate_hook.py` imports `ast_merge_gate.adapters` and returns allow at once when `"merge"` is absent from the command string. Safe flags (`git merge --no-commit`, `--abort`, `--quit`, `--continue`, `--help`) pass through. Real `git merge <branch>` calls (including compound `cd ... && git merge` or `git -C ... merge` chains canonicalized via `posixpath.normpath`) are blocked until `.agents/state/merge_gate_receipt.json` carries `status == "PASS"` matching both `HEAD` and `<branch>^{commit}`. Gemini CLI receives `{}` on allow and `{"decision": "deny", "reason": "..."}` on deny.
 
 ---
 
 ## Configuration
 
-Configure `ast-merge-gate` in `pyproject.toml` under `[tool.ast-merge-gate]`, in `.agents/merge-gate.json`, or both (`.agents/merge-gate.json` overlays `pyproject.toml`). Linked git worktrees automatically inherit the main repository's configuration as a base layer. See [examples/merge-gate.example.json](examples/merge-gate.example.json).
+Configure `ast-merge-gate` in `pyproject.toml` under `[tool.ast-merge-gate]`, in `.agents/merge-gate.json`, or in both (`.agents/merge-gate.json` overlays `pyproject.toml`). Linked Git worktrees inherit the main repository's configuration as a base layer. See [examples/merge-gate.example.json](examples/merge-gate.example.json).
 
 ```json
 {
@@ -202,7 +208,7 @@ Configure `ast-merge-gate` in `pyproject.toml` under `[tool.ast-merge-gate]`, in
 }
 ```
 
-### Equivalent `pyproject.toml` Syntax (Python 3.9+ Compatible)
+### Configuration in `pyproject.toml` (Python 3.9+ compatible)
 
 ```toml
 [tool.ast-merge-gate]
@@ -227,22 +233,22 @@ expires_on = "2026-12-31"
 
 ---
 
-## Architecture & Internals Deep Dive
+## Architecture & internals
 
-### AST Selection, Test-Tampering Guards & Isolated Trial Merges
+### AST selection, test-tampering guards, and isolated trial merges
 
-- **Comment- and docstring-invariant AST symbol diffing:** Formatting, comment, and docstring-only edits select `0` tests. Function, method, class-header/constructor, and module-constant edits emit canonical symbol keys; syntax errors fail closed to the full suite (`*`).
-- **Mock-aware reverse test selection (1-hop index):** Indexes 300+ test files and `tests/` helper/fixture modules via executable-code AST scanning (`CodeReferences` / `extract_code_references`), ignoring comments, docstrings, and prose strings while resolving dynamic `monkeypatch.setattr`, `unittest.mock.patch`, `patch.object`, and `usefixtures` string targets (with a lexical scrubber fallback on `SyntaxError` test files) and strict `>= 4`-char identifier / `< 4`-char `.name(` boundaries.
-- **Blocking test-assertion tampering & LOC budgets:** Enabled by default (`fail_on_test_exploits`, opt-out via `--no-exploit-check`), static AST diff analysis rejects newly introduced `sys.exit(0)` / `sys.exit()` / `os._exit(0)` calls in test files, newly introduced `def __eq__` methods with unconditional `return True` in any `.py` file, and loosened numeric `atol` / `rtol` tolerances in modified test functions. Optional `max_loc_delta` / `--max-loc-delta N` caps net non-blank, non-comment Python source LOC growth (`worktree` minus `HEAD`, crediting deleted files negatively).
-- **Isolated detached worktree trial merge:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, symlinks git-ignored data caches and `.venv` (excluding `.git`, `.agents/state`, and caches), runs each selected test file in its own subprocess (`pytest` or stdlib `unittest` runner) with `worktree/src` shadowing editable installs, tracks peak RSS, enforces time-bounded `ruled_failing` exemptions, checks `HEAD` lazily to fail closed on any `NEW SKIP`, optionally discounts pre-existing `HEAD` failures (`--discount-base-failures`), and unlinks every symlink before removing the worktree.
-- **Atomic PASS receipt & merge-hook guard:** Writes an atomic `merge_gate_receipt.json` bound to `(head_sha, branch_sha, diff_sha256)`. With `"enforce_hook_before_merge": true`, **Claude Code**, **Google Antigravity**, and **Gemini CLI** block `git merge <branch>` until a matching `PASS` receipt exists.
+- **Import-scoped AST symbol diffing (`ScopedSymbolDiff`, `changed_symbols_detailed`):** Formatting, comment, and docstring edits select `0` tests. `changed_symbols_detailed()` partitions structural edits into `module_scoped_symbols` (module constants such as `REPO` or `HERE` and top-level functions such as `main` or `decide`), `class_and_method_symbols` (qualified `Class.method` and duck-typed `.method` calls), and `class_symbols`. Syntax errors fail closed to the full suite (`*`).
+- **Scoped reverse test index and 1-hop helper graph:** Parses test files and `tests/` helpers into executable code references (`CodeReferences`, `extract_code_references`), ignoring comments, docstrings, and prose strings while resolving dynamic `monkeypatch.setattr`, `unittest.mock.patch`, `patch.object`, and `usefixtures` string targets (with a lexical scrubber fallback on `SyntaxError` test files). Module constants and top-level functions propagate strictly to tests that can reach the modified module directly or transitively across the intra-repo import graph, package `__init__.py` re-exports (`TYPE_CHECKING`-guarded imports skipped), 1-hop `tests/` helpers, directory-scoped `conftest.py` fixture and `autouse` scopes, and patch targets. Duck-typed class methods (`.method`) preserve attribute-call recall, and brand-new unimported modules skip unrelated tests.
+- **Test-assertion tampering guard and LOC budget:** Enabled by default (`fail_on_test_exploits`, opt-out via `--no-exploit-check`), static AST diff analysis rejects newly introduced `sys.exit(0)`, `sys.exit()`, or `os._exit(0)` calls in test files, newly introduced `def __eq__` methods with unconditional `return True` in any `.py` file, and loosened numeric `atol` or `rtol` tolerances in modified test functions. Optional `max_loc_delta` (`--max-loc-delta N`) caps net non-blank, non-comment Python source LOC growth (`worktree` minus `HEAD`, crediting deleted files negatively).
+- **Signal-shielded worktree trial merge and dead-PID reaping:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, and symlinks git-ignored data caches and `.venv` (excluding `.git`, `.agents/state`, and caches). Runs each selected test file in its own subprocess (`pytest` or stdlib `unittest`) with `worktree/src` shadowing editable installs, tracks peak resident set size (RSS), enforces time-bounded `ruled_failing` exemptions, checks `HEAD` on demand to fail closed on any `NEW SKIP`, and supports `--discount-base-failures`. Teardown shields `SIGINT` and `SIGTERM` with `SIG_IGN` across child `git` processes (`start_new_session=True`) and runs symlink-and-junction-first `_unlink_all_links_in_tree()` before worktree removal. At startup, `reap_stale_worktrees()` inspects `.owner_pid` markers and reaps orphaned worktrees left by dead process IDs (PIDs) without traversing main-checkout symlink targets.
+- **Atomic PASS receipt and merge-hook guard:** Writes an atomic `merge_gate_receipt.json` bound to `(head_sha, branch_sha, diff_sha256)`. With `"enforce_hook_before_merge": true`, **Claude Code**, **Google Antigravity**, and **Gemini CLI** block `git merge <branch>` until a matching `PASS` receipt exists.
 
-### Cloud CI/CD, Receipts & MCP Interoperability
+### CI/CD, receipts, and MCP interoperability
 
-- **Containerized CI/CD Ready:** Pure Python 3.9+ stdlib (`dependencies = []`, `mypy --strict` across `9` source modules) runs identically on local hosts and ephemeral `GitHub Actions`, `Azure DevOps`, or `Docker` runners via `ast-merge-gate <branch> --list --json` and `ast-merge-gate <branch> --json`.
-- **Structured Receipts & Fast Hook Dispatch:** Emits deterministic JSON selection plans and atomic `merge_gate_receipt.json` files (`head_sha`, `branch_sha`, `diff_sha256`, selected files, exploit findings, peak RSS), and runs alongside `MCP` tool servers either standalone via `hooks/merge_gate_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
+- **Containerized CI/CD ready:** Pure Python 3.9+ standard library (`dependencies = []`, `mypy --strict` across `9` source modules) runs identically on local hosts and ephemeral GitHub Actions, Azure DevOps, or Docker Continuous Integration and Continuous Delivery (CI/CD) runners via `ast-merge-gate <branch> --list --json` and `ast-merge-gate <branch> --json`.
+- **Structured receipts and fast hook dispatch:** Emits deterministic JSON selection plans and atomic `merge_gate_receipt.json` files (`head_sha`, `branch_sha`, `diff_sha256`, selected files, exploit findings, peak RSS). Runs alongside Model Context Protocol (MCP) tool servers standalone via `hooks/merge_gate_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
 
-### Development & Verification
+### Development & verification
 
 ```bash
 # Compile all Python modules
@@ -256,7 +262,7 @@ PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --ass
 
 # Run per-category fault/exploit matrix and real git-history replay benchmark
 PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --assert-recall 1.0 --assert-exploit-recall 1.0 --assert-min-reduction 0.80
-# Replay any external git checkout read-only:
+# Replay any external git checkout without mutating its working tree:
 PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo --max-commits 50
 
 # Optional dev checks (ruff + mypy --strict + pytest)
@@ -269,15 +275,18 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full algorithmic details, [
 
 ---
 
-## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
+## Composable control-plane suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
-|---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
-| **[`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate)** | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `94` tests |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Source Size & Tests | Median Latency (p50) |
+|---|---|---|---|---|
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits, and JSONL replay | `23,312` LOC, `18` modules, `204` tests | `0.293 ms` warm router / `2.744 ms` 5-stage C-shim CLI |
+| **[`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate)** | `PreToolUse` / `BeforeTool` / Merge CLI | Import-scoped AST symbol diffing, 1-hop reverse test selection, test-tampering guard, and signal-shielded `git worktree` trial merges | `10,248` LOC, `9` modules, `56` tests | `2.227 ms` warm 3-module p50 |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric and citation provenance checks, and 15-check Git eval auditing | `17,429` LOC, `15` modules, `106` tests | `0.433 ms` warm p50 |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker, and worktree port isolation | `8,580` LOC, `9` modules, `56` tests | `0.331 ms` warm p50 |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, and SHA-256 frozen-shard seals | `7,657` LOC, `10` modules, `32` tests | `0.649 ms` warm p50 |
+| **Suite total (5 packages)** | End-to-end hook and CLI control plane | Zero-dependency Python standard-library enforcement across Claude Code, Google Antigravity, and Gemini CLI | **`67,226` LOC, `61` modules, `454` tests** | Sub-3 ms warm hook and gate latency |
+
+*Suite counts reflect canonical `src/` Python lines of code, module counts, unit test counts, and warm p50 latencies measured on Python 3.14.3 (`Darwin arm64`).*
 
 ---
 

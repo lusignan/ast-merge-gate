@@ -1,7 +1,7 @@
 {
   "name": "ast-merge-gate",
   "displayName": "AST Merge Gate",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency AST-scoped test selector, ephemeral detached git worktree trial-merge runner, fail-closed skip and test-integrity exploit guard, optional LOC delta simplicity gate, and PreToolUse/BeforeTool git merge receipt guard (pure Python stdlib).",
   "author": {
     "name": "Zac de Lusignan",

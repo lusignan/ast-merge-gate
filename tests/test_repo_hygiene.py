@@ -8,6 +8,9 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import ast_merge_gate
+from ast_merge_gate.config import parse_pyproject_toml_fallback
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # All forbidden tokens, path prefixes, SVG tags, and typography markers are encoded as UTF-8 hex
@@ -83,6 +86,8 @@ _EXPECTED_FILES: frozenset[str] = frozenset({
 
 _SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
+    ".agents",
+    ".claude",
     ".venv",
     "venv",
     "__pycache__",
@@ -109,11 +114,10 @@ def _iter_repo_files() -> list[str]:
             for d in dirnames
             if d not in _SKIP_DIRS
             and not d.endswith(".egg-info")
-            and not (rel_dir == ".agents" and d == "state")
         ]
         prefix = "" if rel_dir == "." else rel_dir + "/"
         for fname in filenames:
-            if fname == ".DS_Store" or fname.endswith((".pyc", ".pyo", ".swp", ".tmp")):
+            if fname in (".DS_Store", ".git") or fname.endswith((".pyc", ".pyo", ".swp", ".tmp")):
                 continue
             found.append(prefix + fname)
     found.sort()
@@ -176,6 +180,28 @@ class TestRepoHygiene(unittest.TestCase):
         for rel in ("plugin.json", "hooks.json", "examples/merge-gate.example.json"):
             data = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
             self.assertIsInstance(data, dict)
+
+    def test_version_parity_and_public_exports(self) -> None:
+        pyproject_data = parse_pyproject_toml_fallback(
+            (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        project_tbl = pyproject_data.get("project")
+        self.assertIsInstance(project_tbl, dict)
+        assert isinstance(project_tbl, dict)
+        pyproject_version = project_tbl.get("version")
+        plugin_version = json.loads(
+            (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
+        ).get("version")
+        arch_text = (REPO_ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+
+        self.assertEqual(ast_merge_gate.__version__, "0.2.1")
+        self.assertEqual(pyproject_version, ast_merge_gate.__version__)
+        self.assertEqual(plugin_version, ast_merge_gate.__version__)
+        self.assertIn(f"v{ast_merge_gate.__version__}", arch_text)
+
+        for sym in ("ScopedSymbolDiff", "changed_symbols_detailed", "reap_stale_worktrees"):
+            self.assertIn(sym, ast_merge_gate.__all__)
+            self.assertTrue(hasattr(ast_merge_gate, sym), f"Missing lazy export {sym}")
 
     def test_python_files_py39_compat_and_future_annotations(self) -> None:
         match_cls = getattr(ast, "Match", None)

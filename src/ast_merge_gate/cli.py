@@ -26,6 +26,7 @@ from .worktree import (
     ephemeral_worktree,
     list_changed_files,
     read_git_blob,
+    reap_stale_worktrees,
     resolve_commit_sha,
     resolve_repo_root,
     run_git,
@@ -213,6 +214,8 @@ def run_gate(
             refusal_reason=str(exc),
             elapsed_s=time.monotonic() - t0,
         )
+
+    reap_stale_worktrees(repo_root)
 
     cfg = load_config(repo_root)
     if discount_base_failures is not None:

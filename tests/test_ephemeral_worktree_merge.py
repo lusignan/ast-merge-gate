@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from ast_merge_gate.ast_diff import check_loc_delta_budget, detect_test_integrity_exploits
 from ast_merge_gate.cli import run_gate
 from ast_merge_gate.runner import has_pytest
-from ast_merge_gate.worktree import resolve_commit_sha, run_git
+from ast_merge_gate.worktree import reap_stale_worktrees, resolve_commit_sha, run_git
 
 
 def _init_sample_repo(repo: Path) -> None:
@@ -1120,6 +1123,172 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                 )
 
             self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group SIGTERM teardown test")
+    def test_subprocess_killpg_sigterm_teardown_preserves_symlinked_main_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo = base / "repo"
+            _init_sample_repo(repo)
+            (repo / ".venv").mkdir(exist_ok=True)
+            (repo / ".venv" / "sentinel.txt").write_text("VENV_OK\n", encoding="utf-8")
+
+            ready_file = base / "ready.txt"
+            src_dir = str((Path(__file__).resolve().parents[1] / "src").resolve())
+            worker_code = (
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "from ast_merge_gate.worktree import ephemeral_worktree\n"
+                f"repo = Path({str(repo)!r})\n"
+                f"ready = Path({str(ready_file)!r})\n"
+                "with ephemeral_worktree(repo, ref='HEAD') as ctx:\n"
+                "    container = ctx.path.parent\n"
+                "    pid_txt = (container / '.owner_pid').read_text(encoding='utf-8').strip()\n"
+                "    assert pid_txt == str(os.getpid()), pid_txt\n"
+                "    assert (ctx.path / 'data').is_symlink()\n"
+                "    assert (ctx.path / '.venv').is_symlink()\n"
+                "    ready.write_text(str(container) + '\\n', encoding='utf-8')\n"
+                "    while True:\n"
+                "        time.sleep(0.05)\n"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = src_dir
+            with subprocess.Popen(
+                [sys.executable, "-c", worker_code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 15.0
+                    while not ready_file.is_file() and time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=5)
+                            self.fail(f"Subprocess exited early ({proc.returncode}): {out}\n{err}")
+                        time.sleep(0.05)
+                    self.assertTrue(ready_file.is_file(), "Timed out waiting for worktree readiness")
+
+                    container_path = Path(ready_file.read_text(encoding="utf-8").strip())
+                    self.assertTrue(container_path.is_dir())
+                    self.assertTrue((container_path / ".owner_pid").is_file())
+
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.communicate(timeout=15)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+
+            # Ephemeral container and git worktree metadata must be completely cleaned up
+            self.assertEqual([p for p in base.iterdir() if "-merge-gate-" in p.name], [])
+            wt_list = run_git(repo, "worktree", "list", "--porcelain", check=True).stdout
+            self.assertEqual(wt_list.count("worktree "), 1, wt_list)
+
+            # Symlinked main-checkout files must remain 100% intact
+            self.assertEqual((repo / "data" / "fixture.txt").read_text(encoding="utf-8"), "CACHE_OK\n")
+            self.assertEqual((repo / ".venv" / "sentinel.txt").read_text(encoding="utf-8"), "VENV_OK\n")
+
+    def test_reap_stale_worktrees_dead_pid_grace_and_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo = base / "sample_repo"
+            _init_sample_repo(repo)
+            (repo / ".venv").mkdir(exist_ok=True)
+            (repo / ".venv" / "sentinel.txt").write_text("VENV_OK\n", encoding="utf-8")
+
+            other_parent = base / "other_parent"
+            other_repo = other_parent / "sample_repo"
+            _init_sample_repo(other_repo)
+
+            # Obtain a guaranteed-dead PID by spawning and reaping a no-op child process
+            with subprocess.Popen([sys.executable, "-c", "pass"]) as dead_proc:
+                dead_pid = dead_proc.pid
+                dead_proc.wait(timeout=10)
+
+            # 1. Dead-PID sibling worktree with symlinks to data/ and .venv/ -> MUST be reaped
+            dead_container = base / f".{repo.name}-merge-gate-deadpid"
+            dead_container.mkdir()
+            (dead_container / ".owner_pid").write_text(f"{dead_pid}\n", encoding="utf-8")
+            dead_wt = dead_container / "wt"
+            run_git(repo, "worktree", "add", "--detach", str(dead_wt), "HEAD", check=True)
+            (dead_wt / "data").symlink_to(repo / "data", target_is_directory=True)
+            (dead_wt / ".venv").symlink_to(repo / ".venv", target_is_directory=True)
+
+            # 2. Live-PID sibling worktree (current process) -> MUST NOT be reaped
+            live_container = base / f".{repo.name}-merge-gate-livepid"
+            live_container.mkdir()
+            (live_container / ".owner_pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+            # 3. Missing .owner_pid within 3600s grace -> MUST NOT be reaped
+            fresh_container = base / f".{repo.name}-merge-gate-freshnopid"
+            fresh_container.mkdir()
+
+            # 4. Missing .owner_pid older than 3600s with symlink to data/ -> MUST be reaped
+            old_container = base / f".{repo.name}-merge-gate-oldnopid"
+            old_wt = old_container / "wt"
+            old_wt.mkdir(parents=True)
+            (old_wt / "data").symlink_to(repo / "data", target_is_directory=True)
+            stale_ts = time.time() - 7200.0
+            os.utime(old_wt, (stale_ts, stale_ts))
+            os.utime(old_container, (stale_ts, stale_ts))
+
+            # 5. Fallback tempdir containers: same-repo dead PID MUST be reaped; other-repo MUST NOT be reaped
+            fallback_dir = Path(tempfile.gettempdir()).resolve()
+            same_fallback = Path(
+                tempfile.mkdtemp(prefix=f".{repo.name}-merge-gate-", dir=str(fallback_dir))
+            )
+            other_fallback = Path(
+                tempfile.mkdtemp(prefix=f".{repo.name}-merge-gate-", dir=str(fallback_dir))
+            )
+            try:
+                (same_fallback / ".owner_pid").write_text(f"{dead_pid}\n", encoding="utf-8")
+                same_wt = same_fallback / "wt"
+                run_git(repo, "worktree", "add", "--detach", str(same_wt), "HEAD", check=True)
+                (same_wt / "data").symlink_to(repo / "data", target_is_directory=True)
+
+                (other_fallback / ".owner_pid").write_text(f"{dead_pid}\n", encoding="utf-8")
+                other_wt = other_fallback / "wt"
+                run_git(other_repo, "worktree", "add", "--detach", str(other_wt), "HEAD", check=True)
+
+                # Run startup reaping via run_gate(--list)
+                rep = run_gate(cwd=repo, since_rev="HEAD", list_only=True)
+                self.assertEqual(rep.exit_code, 0)
+
+                self.assertFalse(dead_container.exists(), "Dead-PID stale worktree was not reaped")
+                self.assertFalse(old_container.exists(), "Expired missing-PID container was not reaped")
+                self.assertFalse(same_fallback.exists(), "Same-repo fallback stale container was not reaped")
+                self.assertTrue(live_container.exists(), "Live-PID container was wrongly reaped")
+                self.assertTrue(fresh_container.exists(), "Fresh missing-PID container was wrongly reaped")
+                self.assertTrue(
+                    other_fallback.exists(),
+                    "Fallback container belonging to another repo was wrongly reaped",
+                )
+
+                # Direct reap_stale_worktrees call is idempotent and leaves live/fresh/other untouched
+                self.assertEqual(reap_stale_worktrees(repo), ())
+
+                # Symlinked main-checkout files must remain 100% untouched
+                self.assertEqual(
+                    (repo / "data" / "fixture.txt").read_text(encoding="utf-8"),
+                    "CACHE_OK\n",
+                )
+                self.assertEqual(
+                    (repo / ".venv" / "sentinel.txt").read_text(encoding="utf-8"),
+                    "VENV_OK\n",
+                )
+                wt_list = run_git(repo, "worktree", "list", "--porcelain", check=True).stdout
+                self.assertEqual(wt_list.count("worktree "), 1, wt_list)
+            finally:
+                if same_fallback.exists():
+                    run_git(repo, "worktree", "remove", "--force", str(same_fallback / "wt"))
+                    shutil.rmtree(same_fallback, ignore_errors=True)
+                if other_fallback.exists():
+                    run_git(other_repo, "worktree", "remove", "--force", str(other_fallback / "wt"))
+                    shutil.rmtree(other_fallback, ignore_errors=True)
+                shutil.rmtree(live_container, ignore_errors=True)
+                shutil.rmtree(fresh_container, ignore_errors=True)
 
 
 if __name__ == "__main__":
