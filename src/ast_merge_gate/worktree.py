@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import os
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -289,13 +291,22 @@ def _is_windows_junction(path: Path) -> bool:
     return bool(file_attrs & reparse_flag)
 
 
+def _unlink_symlink(path: Path) -> None:
+    """Remove a symlink without traversing targets, falling back to ``os.rmdir`` on Windows."""
+    try:
+        path.unlink()
+    except OSError:
+        if os.name == "nt":
+            with contextlib.suppress(OSError):
+                os.rmdir(path)
+
+
 def _unlink_all_links_in_tree(root: Path) -> None:
     """Iteratively remove every symlink or Windows junction under ``root`` without traversing targets."""
     if not root.exists() and not root.is_symlink():
         return
     if root.is_symlink():
-        with contextlib.suppress(OSError):
-            root.unlink()
+        _unlink_symlink(root)
         return
     if _is_windows_junction(root):
         with contextlib.suppress(OSError):
@@ -314,8 +325,7 @@ def _unlink_all_links_in_tree(root: Path) -> None:
             entry_path = Path(entry.path)
             try:
                 if entry.is_symlink():
-                    with contextlib.suppress(OSError):
-                        entry_path.unlink()
+                    _unlink_symlink(entry_path)
                     continue
                 if os.name == "nt" and _is_windows_junction(entry_path):
                     with contextlib.suppress(OSError):
@@ -332,7 +342,7 @@ def unlink_linked_paths(linked_paths: Sequence[Path]) -> None:
     for p in reversed(linked_paths):
         try:
             if p.is_symlink():
-                p.unlink()
+                _unlink_symlink(p)
             elif _is_windows_junction(p) or (os.name == "nt" and p.is_dir()):
                 os.rmdir(p)
             elif p.is_file():
@@ -341,12 +351,97 @@ def unlink_linked_paths(linked_paths: Sequence[Path]) -> None:
             pass
 
 
+def _rmtree_container(path: Path) -> None:
+    """Remove a worktree container after links are stripped, clearing read-only bits on PermissionError."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        _unlink_symlink(path)
+        return
+    if _is_windows_junction(path):
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
+        return
+
+    def _clear_readonly_and_retry(
+        func: Callable[..., Any], target: str, exc: BaseException
+    ) -> None:
+        if not isinstance(exc, PermissionError):
+            return
+        target_path = Path(target)
+        if target_path.is_symlink() or _is_windows_junction(target_path):
+            return
+        with contextlib.suppress(OSError):
+            os.chmod(target_path, os.lstat(target_path).st_mode | stat.S_IWRITE)
+        if func in (os.unlink, os.remove, os.rmdir):
+            with contextlib.suppress(OSError):
+                func(target)
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+        else:
+
+            def _onerror(
+                func: Callable[..., Any],
+                target: str,
+                exc_info: tuple[Any, BaseException, Any],
+            ) -> None:
+                _clear_readonly_and_retry(func, target, exc_info[1])
+
+            shutil.rmtree(path, onerror=_onerror)
+    except OSError:
+        pass
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+_WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN32_ERROR_ACCESS_DENIED = 5
+_WIN32_STILL_ACTIVE = 259
+
+
+def _is_pid_alive_win32(pid: int) -> bool:
+    """Return True when Windows reports ``pid`` as active via OpenProcess + GetExitCodeProcess."""
+    if pid <= 0:
+        return False
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return True
+    try:
+        kernel32: Any = win_dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    except OSError:
+        return True
+
+    if not handle:
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        if not callable(get_last_error):
+            return True
+        return bool(get_last_error() == _WIN32_ERROR_ACCESS_DENIED)
+
+    try:
+        exit_code = ctypes.c_uint32(0)
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        return bool(ok and exit_code.value == _WIN32_STILL_ACTIVE)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _is_pid_alive(pid: int) -> bool:
     """Return True when ``pid`` appears to belong to a live process."""
     if pid <= 0:
         return False
     if pid == os.getpid():
         return True
+    if os.name == "nt":
+        return _is_pid_alive_win32(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -355,7 +450,7 @@ def _is_pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return os.name != "nt"
+        return True
 
 
 def _resolve_git_common_dir(repo_root: Path) -> Path | None:
@@ -403,12 +498,16 @@ def _worktree_matches_repo(container: Path, expected_common_dir: Path) -> bool:
                 cpath = Path(rel_common)
                 if not cpath.is_absolute():
                     cpath = gitdir_resolved / cpath
-                return cpath.resolve() == expected_common_dir
+                return os.path.normcase(str(cpath.resolve())) == os.path.normcase(
+                    str(expected_common_dir)
+                )
         except OSError:
             pass
-    if gitdir_resolved.parent.name == "worktrees":
+    if os.path.normcase(gitdir_resolved.parent.name) == "worktrees":
         try:
-            return gitdir_resolved.parent.parent.resolve() == expected_common_dir
+            return os.path.normcase(
+                str(gitdir_resolved.parent.parent.resolve())
+            ) == os.path.normcase(str(expected_common_dir))
         except OSError:
             return False
     return False
@@ -430,7 +529,7 @@ def reap_stale_worktrees(
     search_dirs: list[tuple[Path, bool]] = [(sibling_dir, False)]
     try:
         fallback_dir = Path(tempfile.gettempdir()).resolve()
-        if fallback_dir != sibling_dir:
+        if os.path.normcase(str(fallback_dir)) != os.path.normcase(str(sibling_dir)):
             search_dirs.append((fallback_dir, True))
     except OSError:
         pass
@@ -440,7 +539,7 @@ def reap_stale_worktrees(
         try:
             with os.scandir(base_dir) as it:
                 for entry in it:
-                    if not entry.name.startswith(prefix):
+                    if not os.path.normcase(entry.name).startswith(os.path.normcase(prefix)):
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -506,7 +605,7 @@ def reap_stale_worktrees(
                 start_new_session=True,
             )
         _unlink_all_links_in_tree(cand)
-        shutil.rmtree(cand, ignore_errors=True)
+        _rmtree_container(cand)
         if not cand.exists():
             reaped.append(cand)
 
@@ -567,7 +666,7 @@ def ephemeral_worktree(
             )
         if tmp_container.exists():
             _unlink_all_links_in_tree(tmp_container)
-            shutil.rmtree(tmp_container, ignore_errors=True)
+            _rmtree_container(tmp_container)
         run_git(resolved_root, "worktree", "prune", start_new_session=True)
 
     if is_main_thread:

@@ -1242,7 +1242,13 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
             other_fallback = Path(
                 tempfile.mkdtemp(prefix=f".{repo.name}-merge-gate-", dir=str(fallback_dir))
             )
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            child_live_container = base / f".{repo.name}-merge-gate-livechild"
             try:
+                child_live_container.mkdir()
+                (child_live_container / ".owner_pid").write_text(f"{child.pid}\n", encoding="utf-8")
+                os.utime(child_live_container, (stale_ts, stale_ts))
+
                 (same_fallback / ".owner_pid").write_text(f"{dead_pid}\n", encoding="utf-8")
                 same_wt = same_fallback / "wt"
                 run_git(repo, "worktree", "add", "--detach", str(same_wt), "HEAD", check=True)
@@ -1260,6 +1266,10 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                 self.assertFalse(old_container.exists(), "Expired missing-PID container was not reaped")
                 self.assertFalse(same_fallback.exists(), "Same-repo fallback stale container was not reaped")
                 self.assertTrue(live_container.exists(), "Live-PID container was wrongly reaped")
+                self.assertTrue(
+                    child_live_container.exists(),
+                    "Live child-PID container was wrongly reaped",
+                )
                 self.assertTrue(fresh_container.exists(), "Fresh missing-PID container was wrongly reaped")
                 self.assertTrue(
                     other_fallback.exists(),
@@ -1281,6 +1291,9 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                 wt_list = run_git(repo, "worktree", "list", "--porcelain", check=True).stdout
                 self.assertEqual(wt_list.count("worktree "), 1, wt_list)
             finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=10)
                 if same_fallback.exists():
                     run_git(repo, "worktree", "remove", "--force", str(same_fallback / "wt"))
                     shutil.rmtree(same_fallback, ignore_errors=True)
@@ -1289,6 +1302,111 @@ class TestEphemeralWorktreeMerge(unittest.TestCase):
                     shutil.rmtree(other_fallback, ignore_errors=True)
                 shutil.rmtree(live_container, ignore_errors=True)
                 shutil.rmtree(fresh_container, ignore_errors=True)
+
+    def test_win32_is_pid_alive_open_process_and_still_active_branches(self) -> None:
+        import contextlib
+        import ctypes
+        from typing import Any
+        from unittest import mock
+
+        from ast_merge_gate import worktree as wt_mod
+
+        test_pid = os.getpid() + 1
+
+        def _run_branch(
+            *,
+            handle: int | None,
+            last_error: int,
+            exit_code: int,
+        ) -> tuple[bool, list[int], list[tuple[str, bool]], list[tuple[int, int, int]]]:
+            closed_handles: list[int] = []
+            dll_calls: list[tuple[str, bool]] = []
+            open_calls: list[tuple[int, int, int]] = []
+
+            class _FakeFunc:
+                def __init__(self, impl: Any) -> None:
+                    self._impl = impl
+                    self.argtypes: Any = None
+                    self.restype: Any = None
+
+                def __call__(self, *args: Any) -> Any:
+                    return self._impl(*args)
+
+            class _FakeKernel32:
+                def __init__(self) -> None:
+                    self.OpenProcess = _FakeFunc(self._open_process)
+                    self.GetExitCodeProcess = _FakeFunc(self._get_exit_code)
+                    self.CloseHandle = _FakeFunc(self._close_handle)
+
+                def _open_process(self, access: int, inherit: int, pid: int) -> int | None:
+                    open_calls.append((access, inherit, pid))
+                    return handle
+
+                def _get_exit_code(self, proc_handle: int, out_ptr: Any) -> int:
+                    if proc_handle != handle:
+                        return 0
+                    out_ptr._obj.value = exit_code
+                    return 1
+
+                def _close_handle(self, proc_handle: int) -> int:
+                    closed_handles.append(proc_handle)
+                    return 1
+
+            fake_kernel32 = _FakeKernel32()
+
+            def _fake_win_dll(name: str, *, use_last_error: bool = False) -> _FakeKernel32:
+                dll_calls.append((name, use_last_error))
+                return fake_kernel32
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    mock.patch.object(ctypes, "WinDLL", _fake_win_dll, create=True)
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        ctypes, "get_last_error", lambda: last_error, create=True
+                    )
+                )
+                stack.enter_context(mock.patch.object(wt_mod.os, "name", "nt"))
+                alive = wt_mod._is_pid_alive(test_pid)
+
+            self.assertEqual(
+                fake_kernel32.OpenProcess.argtypes,
+                [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32],
+            )
+            self.assertEqual(fake_kernel32.OpenProcess.restype, ctypes.c_void_p)
+            self.assertEqual(
+                fake_kernel32.GetExitCodeProcess.argtypes,
+                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)],
+            )
+            self.assertEqual(fake_kernel32.GetExitCodeProcess.restype, ctypes.c_int)
+            self.assertEqual(fake_kernel32.CloseHandle.argtypes, [ctypes.c_void_p])
+            self.assertEqual(fake_kernel32.CloseHandle.restype, ctypes.c_int)
+            return alive, closed_handles, dll_calls, open_calls
+
+        alive, closed, dll_calls, open_calls = _run_branch(handle=None, last_error=87, exit_code=0)
+        self.assertFalse(alive)
+        self.assertEqual(closed, [])
+        self.assertEqual(dll_calls, [("kernel32", True)])
+        self.assertEqual(open_calls, [(0x1000, 0, test_pid)])
+
+        alive, closed, dll_calls, open_calls = _run_branch(handle=None, last_error=5, exit_code=0)
+        self.assertTrue(alive)
+        self.assertEqual(closed, [])
+        self.assertEqual(dll_calls, [("kernel32", True)])
+        self.assertEqual(open_calls, [(0x1000, 0, test_pid)])
+
+        alive, closed, dll_calls, open_calls = _run_branch(handle=0x1234, last_error=0, exit_code=259)
+        self.assertTrue(alive)
+        self.assertEqual(closed, [0x1234])
+        self.assertEqual(dll_calls, [("kernel32", True)])
+        self.assertEqual(open_calls, [(0x1000, 0, test_pid)])
+
+        alive, closed, dll_calls, open_calls = _run_branch(handle=0x1234, last_error=0, exit_code=0)
+        self.assertFalse(alive)
+        self.assertEqual(closed, [0x1234])
+        self.assertEqual(dll_calls, [("kernel32", True)])
+        self.assertEqual(open_calls, [(0x1000, 0, test_pid)])
 
 
 if __name__ == "__main__":
