@@ -6,7 +6,7 @@ Merging agent-authored branches breaks at two extremes. Running a full test suit
 
 <p align="left">
   <a href="https://github.com/lusignan/ast-merge-gate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/ast-merge-gate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#quickstart--hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Google%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Google Antigravity | Gemini CLI"></a>
+  <a href="#quickstart-and-hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Google%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Google Antigravity | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
@@ -14,9 +14,9 @@ Merging agent-authored branches breaks at two extremes. Running a full test suit
 
 ---
 
-## Benchmarks & runtime overhead
+## Benchmarks and runtime overhead
 
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0` for `ast-merge-gate v0.2.1` (`10,347` lines of code (LOC) across `9` Python modules in `src/ast_merge_gate/`, `57` unit tests, `mypy --strict`, **`0` LLM tokens**):
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `PYTHONPATH=src python3 benchmarks/bench_merge_gate.py --assert-p50-ms 25.0 --assert-p99-ms 100.0` for `ast-merge-gate v0.2.1` (`10,347` LOC across `9` Python modules in `src/ast_merge_gate/`, `57` unit tests, `mypy --strict`, **`0` LLM tokens**):
 
 | Scenario | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
@@ -27,6 +27,19 @@ Measured on **Python 3.14.3 (`Darwin arm64`)** via `PYTHONPATH=src python3 bench
 *Synthetic benchmark repository: 200 Python modules, 300 test files, and 1 shared helper module on Python 3.14.3 (`Darwin arm64`). Latencies measure wall-clock time in milliseconds with garbage collection paused around timed loops.*
 
 Pure comment and docstring edits resolve in **`0.961 ms` p50** and run `0` tests. Semantic edits resolve affected tests across direct imports, intra-repo package re-exports, 1-hop test helpers, `conftest.py` fixtures, and `unittest.mock.patch` or `monkeypatch.setattr` targets in **`2.227 ms` p50**.
+
+### Real git history replay
+
+Replayed across real consecutive `parent -> child` commits on `HEAD` using `git diff-tree` and `git cat-file --batch` without modifying the working tree. Reproduce on any Git checkout with `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo`:
+
+| Repository (Commit Range) | Commit Transitions | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Strict-Subset Code Commits | Fail-Closed Full-Suite Commits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..5794162`, `37` commits) | 36 | 12 | 432 | **232** | **46.3%** | 11 | 13 | 12 (`12` config/trigger, `0` full-reach surprises) |
+| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..7190740`, `13` commits) | 12 | 5 | 60 | **34** | **43.3%** | 5 | 1 | 6 (`4` config/trigger, `2` full-reach) |
+
+*Non-mutating commit-stream replay on Python 3.14.3 (`Darwin arm64`) counting selected test-file executions against full-suite runs (`transitions x test files`).*
+
+On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`37` commits, `36` transitions, `12` test files), import-scoped symbol propagation cuts test-file executions by **`46.3%`** (`232` versus `432`), skipping `11` non-semantic commits, running strict subsets on `13` code commits, and producing **`0` full-reach surprises**. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`13` commits, `12` transitions, `5` test files), replay cuts test-file executions by **`43.3%`** (`34` versus `60`) with `5` zero-test skips.
 
 ### Outcome benchmark: fault, exploit, and skip matrix
 
@@ -46,22 +59,9 @@ Across all 100 commits, `ast-merge-gate` achieves a **`95.80%` test-run reductio
 
 **Scope boundary:** Static AST resolution covers direct symbol imports, intra-repo package `__init__.py` re-exports, directory-scoped `conftest.py` fixtures, and 1-hop test helpers. Pin deeper `>= 2`-hop indirect chains or dynamic `getattr` and registry dispatch with `always_run` or `full_suite_trigger_globs`.
 
-### Real git history replay
-
-Replayed across real consecutive `parent -> child` commits on `HEAD` using `git diff-tree` and `git cat-file --batch` without modifying the working tree. Reproduce on any Git checkout with `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py --repo /path/to/repo`:
-
-| Repository (Commit Range) | Commit Transitions | Test Files | Full-Suite Runs | `ast-merge-gate` Runs | Execution Reduction | Zero-Test Skips (`0` runs) | Strict-Subset Code Commits | Fail-Closed Full-Suite Commits |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`788f748..5794162`, `37` commits) | 36 | 12 | 432 | **232** | **46.3%** | 11 | 13 | 12 (`12` config/trigger, `0` full-reach surprises) |
-| [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`7de4c77..7190740`, `13` commits) | 12 | 5 | 60 | **34** | **43.3%** | 5 | 1 | 6 (`4` config/trigger, `2` full-reach) |
-
-*Non-mutating commit-stream replay on Python 3.14.3 (`Darwin arm64`) counting selected test-file executions against full-suite runs (`transitions x test files`).*
-
-On [`lusignan/eutectic`](https://github.com/lusignan/eutectic) (`37` commits, `36` transitions, `12` test files), import-scoped symbol propagation cuts test-file executions by **`46.3%`** (`232` versus `432`), skipping `11` non-semantic commits, running strict subsets on `13` code commits, and producing **`0` full-reach surprises**. On [`lusignan/ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`13` commits, `12` transitions, `5` test files), replay cuts test-file executions by **`43.3%`** (`34` versus `60`) with `5` zero-test skips.
-
 ---
 
-## Quickstart & hook setup
+## Quickstart and hook setup
 
 ### 1. Install from source
 
@@ -233,22 +233,22 @@ expires_on = "2026-12-31"
 
 ---
 
-## Architecture & internals
+## Architecture and internals
 
 ### AST selection, test-tampering guards, and isolated trial merges
 
 - **Import-scoped AST symbol diffing (`ScopedSymbolDiff`, `changed_symbols_detailed`):** Formatting, comment, and docstring edits select `0` tests. `changed_symbols_detailed()` partitions structural edits into `module_scoped_symbols` (module constants such as `REPO` or `HERE` and top-level functions such as `main` or `decide`), `class_and_method_symbols` (qualified `Class.method` and duck-typed `.method` calls), and `class_symbols`. Syntax errors fail closed to the full suite (`*`).
 - **Scoped reverse test index and 1-hop helper graph:** Parses test files and `tests/` helpers into executable code references (`CodeReferences`, `extract_code_references`), ignoring comments, docstrings, and prose strings while resolving dynamic `monkeypatch.setattr`, `unittest.mock.patch`, `patch.object`, and `usefixtures` string targets (with a lexical scrubber fallback on `SyntaxError` test files). Module constants and top-level functions propagate strictly to tests that can reach the modified module directly or transitively across the intra-repo import graph, package `__init__.py` re-exports (`TYPE_CHECKING`-guarded imports skipped), 1-hop `tests/` helpers, directory-scoped `conftest.py` fixture and `autouse` scopes, and patch targets. Duck-typed class methods (`.method`) preserve attribute-call recall, and brand-new unimported modules skip unrelated tests.
 - **Test-assertion tampering guard and LOC budget:** Enabled by default (`fail_on_test_exploits`, opt-out via `--no-exploit-check`), static AST diff analysis rejects newly introduced `sys.exit(0)`, `sys.exit()`, or `os._exit(0)` calls in test files, newly introduced `def __eq__` methods with unconditional `return True` in any `.py` file, and loosened numeric `atol` or `rtol` tolerances in modified test functions. Optional `max_loc_delta` (`--max-loc-delta N`) caps net non-blank, non-comment Python source LOC growth (`worktree` minus `HEAD`, crediting deleted files negatively).
-- **Signal-shielded worktree trial merge and dead-PID reaping:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, and symlinks git-ignored data caches and `.venv` (excluding `.git`, `.agents/state`, and caches). Runs each selected test file in its own subprocess (`pytest` or stdlib `unittest`) with `worktree/src` shadowing editable installs, tracks peak resident set size (RSS), enforces time-bounded `ruled_failing` exemptions, checks `HEAD` on demand to fail closed on any `NEW SKIP`, and supports `--discount-base-failures`. Teardown shields `SIGINT` and `SIGTERM` with `SIG_IGN` across child `git` processes (`start_new_session=True`) and runs symlink-and-junction-first `_unlink_all_links_in_tree()` before worktree removal. At startup, `reap_stale_worktrees()` inspects `.owner_pid` markers (via `os.kill(pid, 0)` on POSIX and Win32 `OpenProcess` + `STILL_ACTIVE` checks on Windows) and reaps orphaned worktrees left by dead PIDs without traversing main-checkout symlink targets.
+- **Signal-shielded worktree trial merge and dead-PID reaping:** Creates a sibling detached worktree at `HEAD`, runs `git merge --no-ff --no-commit <branch>`, and symlinks git-ignored data caches and `.venv` (excluding `.git`, `.agents/state`, and caches). Runs each selected test file in its own subprocess (`pytest` or stdlib `unittest`) with `worktree/src` shadowing editable installs, tracks peak RSS, enforces time-bounded `ruled_failing` exemptions, checks `HEAD` on demand to fail closed on any `NEW SKIP`, and supports `--discount-base-failures`. Teardown shields `SIGINT` and `SIGTERM` with `SIG_IGN` across child `git` processes (`start_new_session=True`) and runs symlink-and-junction-first `_unlink_all_links_in_tree()` before worktree removal. At startup, `reap_stale_worktrees()` inspects `.owner_pid` markers (via `os.kill(pid, 0)` on POSIX and Win32 `OpenProcess` + `STILL_ACTIVE` checks on Windows) and reaps orphaned worktrees left by dead PIDs without traversing main-checkout symlink targets.
 - **Atomic PASS receipt and merge-hook guard:** Writes an atomic `merge_gate_receipt.json` bound to `(head_sha, branch_sha, diff_sha256)`. With `"enforce_hook_before_merge": true`, **Claude Code**, **Google Antigravity**, and **Gemini CLI** block `git merge <branch>` until a matching `PASS` receipt exists.
 
 ### CI/CD, receipts, and MCP interoperability
 
 - **Containerized CI/CD ready:** Pure Python 3.9+ standard library (`dependencies = []`, `mypy --strict` across `9` source modules) runs identically on local hosts and ephemeral GitHub Actions, Azure DevOps, or Docker CI/CD runners via `ast-merge-gate <branch> --list --json` and `ast-merge-gate <branch> --json`.
-- **Structured receipts and fast hook dispatch:** Emits deterministic JSON selection plans and atomic `merge_gate_receipt.json` files (`head_sha`, `branch_sha`, `diff_sha256`, selected files, exploit findings, peak RSS). Runs alongside Model Context Protocol (MCP) tool servers standalone via `hooks/merge_gate_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
+- **Structured receipts and fast hook dispatch:** Emits deterministic JSON selection plans and atomic `merge_gate_receipt.json` files (`head_sha`, `branch_sha`, `diff_sha256`, selected files, exploit findings, peak RSS). Runs alongside MCP tool servers standalone via `hooks/merge_gate_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
 
-### Development & verification
+### Development and verification
 
 ```bash
 # Compile all Python modules
