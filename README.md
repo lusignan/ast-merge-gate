@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ast-merge-gate" src="assets/opengraph.svg" width="100%">
+  <img alt="ast-merge-gate" src="assets/opengraph.svg" width="70%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib pre-merge and `PreToolUse` / `BeforeTool` gate (`v0.2.1`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that diffs docstring-invariant Python ASTs across a 1-hop mock-aware reverse symbol index, skips unaffected tests, blocks test-AST reward-hacking mutations, and verifies trial merges in detached `git worktree` checkouts.
@@ -28,6 +28,19 @@ Replayed non-mutating `parent -> child` commit transitions via `git diff-tree` a
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `lusignan/eutectic` (`788f748..5794162`, 37 commits) | 36 | 12 | 432 | **232** | **46.3%** | 11 | 12 (`0` full-reach surprises) |
 | `lusignan/ast-merge-gate` (`7de4c77..7190740`, 13 commits) | 12 | 5 | 60 | **34** | **43.3%** | 5 | 6 (`4` config/trigger, `2` full-reach) |
+
+### Regression recall and test-tampering matrix (100 synthetic commits)
+
+Fault-injection matrix from `PYTHONPATH=src python3 benchmarks/bench_selection_recall.py`:
+
+| Metric | Baseline | With `ast-merge-gate` |
+| --- | --- | --- |
+| Test runs across `100` commits | `6,000` (full suite every commit) | **`252`** (**`95.80%` fewer**; `100.0%` [`25/25`] docstring and comment only commits skipped) |
+| Regression recall (all `65` injected regressions) | `100.0%` (`65/65`) across all `6,000` full-suite runs | **`100.0%` (`65/65`)** in `252` selected runs |
+| Regression recall on 1-hop shared helper changes | `0.0%` (`0/20`) with naive filename matching | **`100.0%` (`20/20`)**, **+100.0 percentage points** |
+| Fake-green test tampering blocked (`sys.exit(0)`, tautological `__eq__`, loosened `atol`) | `0.0%` (`0/7`) caught by standard test runners | **`100.0%` (`7/7`)** at **`0.0%` (`0/93`)** false positives |
+
+*A false positive is an honest commit that the tamper check wrongly blocks. Naive filename matching runs only `test_<module>.py` for each changed `<module>.py`.*
 
 ## How it works
 
