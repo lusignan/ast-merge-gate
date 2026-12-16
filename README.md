@@ -1,5 +1,5 @@
-<p align="left">
-  <a href="#readme"><img alt="ast-merge-gate" src="assets/logo.svg" height="96"></a>
+<p align="center">
+  <img alt="ast-merge-gate" src="assets/opengraph.svg" width="100%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib pre-merge and `PreToolUse` / `BeforeTool` gate (`v0.2.1`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that diffs docstring-invariant Python ASTs across a 1-hop mock-aware reverse symbol index, skips unaffected tests, blocks test-AST reward-hacking mutations, and verifies trial merges in detached `git worktree` checkouts.
@@ -162,8 +162,6 @@ With `"enforce_hook_before_merge": true`, the hook blocks `git merge <branch>` u
 - **Dynamic dispatch fallback:** Runtime string concatenation in `importlib.import_module`, dynamic `getattr` registries, C-extension side effects, and variable-bound `patch.object` targets cannot be resolved statically and require `always_run` pinning or full-suite fallback.
 - **Residual test-tampering vectors:** Static test-AST scanning blocks `sys.exit(0)`, `__eq__` overrides, loosened `atol`/`rtol` literals, and added skip decorators, but cannot detect semantic test hollowing such as mocking the target function under test, swallowing `AssertionError` inside custom helper wrappers, or zeroing fixture inputs.
 
-## Architecture docs and provenance
+## Architecture
 
 See [`docs/`](docs/) for full CLI flags, JSON hook payload schemas, and synthetic fault-injection corpus methodology.
-
-Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
