@@ -48,6 +48,8 @@ Fault-injection matrix from `PYTHONPATH=src python3 benchmarks/bench_selection_r
 2. **Mock-aware 1-hop reverse symbol indexing:** Walks intra-repo `import` / `from ... import` edges, `__init__.py` package re-exports, directory-scoped `conftest.py` fixtures, 1-hop test-helper modules, and string-targeted `unittest.mock.patch` / `monkeypatch.setattr` targets to select affected `pytest` files, failing closed to the full suite when build/config files (`pyproject.toml`) change.
 3. **Pre-merge test-AST integrity scan & detached worktree trial merge:** Inspects modified `tests/**/*.py` ASTs to reject early process exits, unconditional equality overrides, relaxed numeric tolerances, new skip markers, and `--max-loc-delta` breaches before executing selected tests inside an ephemeral detached `git worktree`.
 
+Every CLI flag, exit code, and configuration key below was checked against `ast-merge-gate --help` and `examples/merge-gate.example.json`:
+
 | Surface | Name | Behavior |
 | --- | --- | --- |
 | Argument | `branch` | Git branch or commit ref to trial-merge against `HEAD`. |
@@ -178,3 +180,5 @@ With `"enforce_hook_before_merge": true`, the hook blocks `git merge <branch>` u
 ## Architecture
 
 See [`docs/`](docs/) for full CLI flags, JSON hook payload schemas, and synthetic fault-injection corpus methodology.
+
+Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
